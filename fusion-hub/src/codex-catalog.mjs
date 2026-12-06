@@ -68,7 +68,7 @@ function normalizeModelForCustomCatalog(model) {
 }
 
 export function listAvailablePrimaryModels() {
-	const cachePath = path.join(os.homedir(), '.codex', 'models_cache.json');
+	const cachePath = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'models_cache.json');
 	if (!fs.existsSync(cachePath)) {
 		return [{ slug: FUSION_UPSTREAM_MODEL, displayName: 'GPT-6.2-Sol', description: '默认主控模型' }];
 	}
@@ -91,7 +91,7 @@ export function listAvailablePrimaryModels() {
 
 export function generateFusionModelCatalog(upstreamSlug = FUSION_UPSTREAM_MODEL) {
 	const targetUpstream = String(upstreamSlug || FUSION_UPSTREAM_MODEL).trim() || FUSION_UPSTREAM_MODEL;
-	const cachePath = path.join(os.homedir(), '.codex', 'models_cache.json');
+	const cachePath = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'models_cache.json');
 	if (!fs.existsSync(cachePath)) {
 		throw new Error(`未找到 Codex 模型缓存文件: ${cachePath}`);
 	}
@@ -102,7 +102,7 @@ export function generateFusionModelCatalog(upstreamSlug = FUSION_UPSTREAM_MODEL)
 	}
 
 	const normalized = rawModels
-		.filter((m) => m && m.slug !== FUSION_VIRTUAL_SLUG)
+		.filter((m) => m && m.slug && m.slug !== FUSION_VIRTUAL_SLUG)
 		.map(normalizeModelForCustomCatalog);
 
 	const templateBase =
@@ -111,14 +111,18 @@ export function generateFusionModelCatalog(upstreamSlug = FUSION_UPSTREAM_MODEL)
 		normalized.find((m) => m.visibility === 'list') ||
 		normalized[0];
 
+	if (!templateBase) throw new Error('Codex 模型缓存中没有可以作为 Fusion 主控的模型');
+
 	const fusionModel = structuredClone(templateBase);
 	fusionModel.slug = FUSION_VIRTUAL_SLUG;
 	fusionModel.display_name = 'Fusion 全模型协同';
 	fusionModel.description =
-		`伪装聚合模型（当前主控：${templateBase.display_name || targetUpstream}）：统筹 Antigravity (Hydrogen/Neon) + 豆包 DeepSeek + Codex 全部模型活动并实时同步主控制面板。`;
+		`伪装聚合模型（当前主控：${templateBase.display_name || templateBase.slug}）：统筹 Antigravity (Hydrogen/Neon) + 豆包 DeepSeek + Codex 全部模型活动并实时同步主控制面板。`;
 	fusionModel.visibility = 'list';
 	fusionModel.priority = 0;
-	fusionModel.default_reasoning_level = 'high';
+	if (fusionModel.supported_reasoning_levels?.some(({ effort }) => effort === 'high')) {
+		fusionModel.default_reasoning_level = 'high';
+	}
 	fusionModel.base_instructions = `${FUSION_OMNI_SYSTEM_PREAMBLE}\n\n${fusionModel.base_instructions || ''}`;
 	if (fusionModel.model_messages && typeof fusionModel.model_messages.instructions_template === 'string') {
 		fusionModel.model_messages.instructions_template = `${FUSION_OMNI_SYSTEM_PREAMBLE}\n\n${fusionModel.model_messages.instructions_template}`;
@@ -132,7 +136,7 @@ export function generateFusionModelCatalog(upstreamSlug = FUSION_UPSTREAM_MODEL)
 	return {
 		path: FUSION_MODELS_PATH,
 		virtualSlug: FUSION_VIRTUAL_SLUG,
-		upstreamModel: targetUpstream,
+		upstreamModel: templateBase.slug,
 		totalModels: catalog.models.length,
 	};
 }

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+BIN_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ -x "$BIN_DIR/FusionWindow" ]]; then
+  ROOT_DIR="$(cd "$BIN_DIR/../../.." && pwd)"
+else
+  ROOT_DIR="$(cd "$BIN_DIR/.." && pwd)"
+fi
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
+BASE_URL="http://127.0.0.1:${FUSION_PORT:-8935}"
+if ! curl -fsS --max-time 1 "$BASE_URL/api/health" >/dev/null 2>&1; then
+  "$ROOT_DIR/toggle-fusion-model.sh" on
+  for _ in {1..20}; do
+    if curl -fsS --max-time 1 "$BASE_URL/api/health" >/dev/null 2>&1; then break; fi
+    sleep 0.3
+  done
+  curl -fsS --max-time 1 "$BASE_URL/api/health" >/dev/null
+fi
+if [[ "${1:-}" != --browser && -x "$BIN_DIR/FusionWindow" ]]; then
+  exec "$BIN_DIR/FusionWindow" "$BASE_URL/conversations/conv-codex-main"
+fi
+exec open "$BASE_URL/dashboard"

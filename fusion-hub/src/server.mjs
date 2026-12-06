@@ -25,6 +25,21 @@ const PORT = Number(process.env.FUSION_PORT || 8935);
 const HOST = process.env.FUSION_HOST || '127.0.0.1';
 const FRONTEND_BUILD_DIR = process.env.FUSION_FRONTEND_BUILD || path.resolve(__dirname, '../../xpressclaw/frontend/build');
 
+const MODEL_CATALOG_ENABLED = process.env.FUSION_MODEL_CATALOG !== 'off';
+
+function setPrimaryModel(model) {
+	const orchestrator = store.state.orchestrator;
+	orchestrator.upstreamModel = model;
+	orchestrator.model = model;
+	orchestrator.lastUpdatedAt = nowIso();
+	const worker = store.state.workerState['codex-orchestrator'];
+	if (worker) {
+		worker.model = `fusion-omni → ${model}`;
+		worker.lastActivityAt = orchestrator.lastUpdatedAt;
+	}
+	store.scheduleSave();
+}
+
 const MIME_TYPES = {
 	'.html': 'text/html; charset=utf-8',
 	'.js': 'application/javascript; charset=utf-8',
@@ -771,29 +786,26 @@ const server = http.createServer(async (req, res) => {
 			if (!available.some((entry) => entry.slug === nextModel)) {
 				return sendJson(res, 400, { error: '请选择 Codex 模型目录中的模型。' });
 			}
-			store.state.orchestrator.upstreamModel = nextModel;
-			store.state.orchestrator.model = nextModel;
-			store.state.orchestrator.lastUpdatedAt = nowIso();
-			const ws = store.state.workerState['codex-orchestrator'];
-			if (ws) {
-				ws.model = `fusion-omni → ${nextModel}`;
-				ws.lastActivityAt = store.state.orchestrator.lastUpdatedAt;
+			let effectiveModel = nextModel;
+			if (MODEL_CATALOG_ENABLED) {
+				try {
+					effectiveModel = generateFusionModelCatalog(nextModel).upstreamModel;
+				} catch (error) {
+					return sendJson(res, 503, { error: `无法更新 Codex 模型目录：${error.message}` });
+				}
 			}
-			try {
-				generateFusionModelCatalog(nextModel);
-			} catch {}
+			setPrimaryModel(effectiveModel);
 			store.addSyncEvent({
 				kind: 'context',
 				actor: 'codex-orchestrator',
-				title: `切换全模型协同主模型为 ${nextModel}`,
-				detail: `Codex 中选择 Fusion 全模型协同 (fusion-omni) 时，下一轮起自动路由至 ${nextModel}`,
+				title: `切换全模型协同主模型为 ${effectiveModel}`,
+				detail: `Codex 中选择 Fusion 全模型协同 (fusion-omni) 时，下一轮起自动路由至 ${effectiveModel}`,
 				status: 'completed',
 			});
 			store.broadcastFusionEvent('orchestrator_updated', store.state.orchestrator);
 			store.bumpRevision('agents');
-			store.scheduleSave();
 			return sendJson(res, 200, {
-				upstreamModel: nextModel,
+				upstreamModel: effectiveModel,
 				availablePrimaryModels: available,
 			});
 		}
@@ -998,7 +1010,7 @@ const server = http.createServer(async (req, res) => {
 		if (pathname === '/api/schedules' || pathname.startsWith('/api/schedules/')) {
 			return sendJson(res, 501, { error: '当前 Fusion 服务尚未接入定时任务。' });
 		}
-		if (pathname === '/api/settings/profile') return sendJson(res, 200, { name: '本机用户', avatar: null });
+		if (pathname === '/api/settings/profile') return sendJson(res, 200, { name: process.env.USER || '本机用户', avatar: null });
 		if (pathname === '/api/settings/instance') {
 			return sendJson(res, 200, {
 				instance_id: 'fusion-local',
@@ -1039,8 +1051,9 @@ server.listen(PORT, HOST, () => {
 	console.log(`[fusion-hub] 主控制面板与协同引擎已启动: http://${HOST}:${PORT}`);
 	console.log(`[fusion-hub] 工作区目录: ${store.state.workspace}`);
 	try {
-		if (process.env.FUSION_MODEL_CATALOG !== 'off') {
-			const cat = generateFusionModelCatalog(store.state.orchestrator.upstreamModel || 'gpt-6.2-sol');
+		if (MODEL_CATALOG_ENABLED) {
+			const cat = generateFusionModelCatalog(store.state.orchestrator.upstreamModel);
+			if (cat.upstreamModel !== store.state.orchestrator.upstreamModel) setPrimaryModel(cat.upstreamModel);
 			console.log(`[fusion-hub] 已生成 Codex 伪装模型目录 (${cat.virtualSlug} → ${cat.upstreamModel}, 共 ${cat.totalModels} 个模型): ${cat.path}`);
 		}
 	} catch (err) {

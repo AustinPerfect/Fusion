@@ -37,7 +37,7 @@ npm --prefix xpressclaw/frontend run build
 在同一个终端的仓库根目录运行下面的启动命令。
 
 ~~~sh
-FUSION_MODEL_CATALOG=off ./start-fusion.sh
+./start-fusion.sh
 ~~~
 
 看到「主控制面板与协同引擎已启动」后，保持终端运行，再用浏览器打开 [项目](http://127.0.0.1:8935/projects)、[新建对话](http://127.0.0.1:8935/conversations/new)或[控制面板](http://127.0.0.1:8935/dashboard)。
@@ -62,10 +62,21 @@ Fusion 可以先启动网页，再接入模型。要发任务或同步某个来�
 
 用 `command -v codex`、`command -v agy` 或 `command -v doubao` 检查当前终端是否能找到对应程序。CLI 安装在自定义位置时，可用 `FUSION_CODEX_BIN`、`FUSION_AGY_BIN` 或 `FUSION_DOUBAO_BIN` 指定该程序的绝对路径，然后重启 Hub。
 
+### macOS 原生窗口（可选）
+
+先构建前端，再用 Xcode 命令行工具生成原生窗口。应用保存在源码目录。
+
+~~~sh
+./macos/build-app.sh
+open "Fusion 主控制面板.app"
+~~~
+
+也可以双击「启动 Fusion 主控制面板.command」，从浏览器进入工作台。两个入口都会复用已运行的 Hub。服务未运行时，`./toggle-fusion-model.sh on` 会安装并启动当前用户的 LaunchAgent。用 `./toggle-fusion-model.sh status` 查看状态，或用 `./toggle-fusion-model.sh off` 停止后台服务。
+
 ### 常见启动问题
 
-- **端口占用**。如果终端出现 `EADDRINUSE`，用 `FUSION_PORT=8936 FUSION_MODEL_CATALOG=off ./start-fusion.sh` 改用 8936 端口，再打开对应的本机地址。
-- **脚本缺少执行权限**。如果终端显示 `permission denied`，用 `FUSION_MODEL_CATALOG=off bash ./start-fusion.sh` 启动。
+- **端口占用**。如果终端出现 `EADDRINUSE`，用 `FUSION_PORT=8936 ./start-fusion.sh` 改用 8936 端口，再打开对应的本机地址。
+- **脚本缺少执行权限**。如果终端显示 `permission denied`，用 `bash ./start-fusion.sh` 启动。
 - **浏览器只显示 API 服务提示**。在源码根目录重跑 `npm --prefix xpressclaw/frontend run build`，确认生成了 `xpressclaw/frontend/build/index.html`。
 - **终端找不到 Node.js，或无法加载 `node:sqlite`**。先检查 `node --version`，将当前终端切换到 Node.js 22.15 或更高版本。
 - **节点显示不可用**。在当前终端确认相应 CLI 的路径和登录状态，重启 Fusion 后到控制面板查看该节点。
@@ -82,19 +93,44 @@ Fusion 默认把状态和项目索引保存在 `~/.fusion-hub/`。用 `FUSION_DA
 FUSION_MODEL_CATALOG=off FUSION_CODEX_SYNC=off FUSION_PROVIDER_SYNC=off ./start-fusion.sh
 ~~~
 
-## 在 Codex 中使用 Fusion 工具（可选）
+## 在 Codex 中启用自动分工
 
-先启动 Hub。在 Fusion 源码根目录里执行下面的命令，将本仓库的 MCP 服务注册到本机 Codex。重新打开 Codex 后，Fusion 工具可用于任务派发和共享上下文。[Codex MCP 配置文档](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
+1. 用原生 Codex 登录 ChatGPT 并打开一次会话，让 Codex 生成模型缓存。随后从 Fusion 源码目录运行 `./start-fusion.sh`。之前以 `FUSION_MODEL_CATALOG=off` 启动时，请停止旧进程并重新启动。终端会输出生成的模型目录路径。
+2. 对支持独立配置文件的 Codex 版本（已用 0.172 验证），将下方内容保存为 `~/.codex/fusion.config.toml`。设置了 `CODEX_HOME` 时，将文件放在该目录。把源码路径改成实际路径，Node.js 路径使用 `command -v node` 的输出。如果修改了 Hub 端口，配置中的三处端口都要一起改。
+
+~~~toml
+model = "fusion-omni"
+model_provider = "fusion"
+model_catalog_json = "/绝对路径/Fusion/fusion-hub/fusion-models.json"
+
+[model_providers.fusion]
+name = "Fusion (with ChatGPT)"
+base_url = "http://127.0.0.1:8935/codex-proxy/v1"
+requires_openai_auth = true
+wire_api = "responses"
+supports_websockets = false
+
+[mcp_servers.fusion-hub]
+command = "/绝对路径/node"
+args = ["/绝对路径/Fusion/fusion-hub/src/mcp-server.mjs"]
+env = { FUSION_HUB_URL = "http://127.0.0.1:8935", FUSION_PORT = "8935" }
+~~~
+
+3. 保持 Hub 运行，执行 `codex -p fusion` 启动。用 `codex -p fusion mcp list` 检查 MCP 注册。要在桌面端使用，可把同样的设置合并进 `~/.codex/config.toml`，保留其他供应商与 MCP 设置。想保留原默认模型时，跳过首行 `model`，重新打开后手动选择「Fusion 全模型协同」。
+
+选择 `fusion-omni` 后，Codex 会加载[分工规则](AGENTS.md#模型自动分工)，按任务决定是否派发。实际处理请求的 Codex 模型可在 Fusion 控制面板切换。各执行节点使用各自在本机安装、登录的 CLI 和插件。
+
+如果只想使用派发与共享上下文工具，可在源码目录按下方方式注册 MCP。[Codex MCP 配置文档](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 
 ~~~sh
-codex mcp add fusion-hub --env FUSION_MODEL_CATALOG=off -- "$(command -v node)" "$PWD/fusion-hub/src/mcp-server.mjs"
+codex mcp add fusion-hub -- "$(command -v node)" "$PWD/fusion-hub/src/mcp-server.mjs"
 codex mcp list
 ~~~
 
-如果 Hub 使用 8936 端口，在 `codex mcp add` 命令的 `--` 之前同时加上 `--env FUSION_HUB_URL=http://127.0.0.1:8936` 和 `--env FUSION_PORT=8936`。各模型使用各自配置的插件。
+使用自定义 Hub 端口时，在 `--` 前加入 `--env FUSION_HUB_URL=http://127.0.0.1:8936 --env FUSION_PORT=8936`，并换成实际端口。
 
 Antigravity 的桌面操作扩展和 macOS 改进发布在 [Antigravity Computer Use](https://github.com/AustinPerfect/antigravity-computer-use)。画布指针与桌面操作是独立功能。
 
 ## 许可
 
-Fusion 使用 [GNU GPL v3.0](LICENSE)。前端基于 [XpressClaw](https://github.com/XpressAI/xpressclaw)，并保留其许可和[第三方声明](THIRD_PARTY_NOTICES.md)。本仓库发布 Fusion 所需的前端与本地 Hub 源码。各模型 CLI、原生运行时与本机配置由使用者各自安装。
+Fusion 使用 [GNU GPL v3.0](LICENSE)。前端基于 [XpressClaw](https://github.com/XpressAI/xpressclaw)，并保留其许可和[第三方声明](THIRD_PARTY_NOTICES.md)。Fusion 使用 XpressClaw 的 Svelte 前端，由 Fusion Hub 提供接口。运行 Fusion 不需要构建或启动 XpressClaw 的 Rust 服务。Mac 应用和模型目录在本机生成，CLI、账号和个人项目数据由各自设备管理。

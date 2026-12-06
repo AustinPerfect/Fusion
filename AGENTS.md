@@ -1,31 +1,35 @@
-# Fusion 项目协作规则
+# Fusion 多模型协同主控协议
 
-主控和执行节点每轮都要遵循当前用户要求、项目规则及其中的例外。派发时交代任务范围和适用约束，交付前核验结果。跟进工作优先接续当前对话。
+Codex 是主要对话入口。主控模型由控制面板选择，主控推理档位由 Codex 当前会话决定。本地 `fusion-hub` 提供共享上下文与活动记录（`http://127.0.0.1:8935/dashboard`）。
+
+## 可协同的模型节点（共享同一份上下文与工作区）
+1. **`antigravity`**（Google Antigravity `agy` CLI，`gemini-4-neon-high`）：擅长复杂架构分析、深度推理、前端 UI/交互和跨文件调研。
+2. **`deepseek-v4-1-flash`**（豆包 CLI，`person-deepseek-v4-1-flash-261017`）：超高速响应，适合并行信息提取、批量改写、测试草稿、文档与代码审查辅助。
+3. **`codex-worker`**（Codex 执行节点，`gpt-6.2-sol`）：复刻本机 Codex 配置，负责独立子模块的精准实现与验证。
+4. **你自身（Codex 主对话端）**：保持为用户提供唯一主对话入口，负责总控拆解、直接编辑关键文件、调用 Codex 插件（GitHub、Notion、Cloudflare、Browser 等）以及汇总最终交付。
 
 ## 模型自动分工
+**必须遵循现有规则。** 主控和执行节点每轮都须按当前适用的用户要求、项目规则及其中的例外执行。派发时把本任务适用的约束交代清楚，交付前逐项核验。
 
-简单任务由当前模型直接完成。有明确收益时再派发。复杂任务由 Codex 或 Gemini Neon 主导，Codex 负责总体判断、关键取舍和验收。
+0. **模型分工**。审美与界面优先考虑 DeepSeek 或 Antigravity 的 Hydrogen / Neon。PPT 通常优先考虑 DeepSeek，复杂视觉编排可按需考虑 Hydrogen / Neon。简单任务直接完成，复杂任务在能实际受益时再加模型。
+   - DeepSeek 可以直接修改分给它的网页或应用 UI 组件、布局与样式。派发时明确涉及的页面或组件和修改边界，由 Codex 负责功能接入和验收。
+   - 复杂的网页或应用 UI 可由 Antigravity 的 Gemini Neon 主导设计和实现，Codex 负责功能接入和验收。
+   - **视频制作**优先选 Antigravity 的 Gemini Neon。脚本、分镜和镜头提示词可按需由 DeepSeek 协助。
+   - **复杂任务的主控**由 Codex 或 Antigravity 的 Gemini Neon 担任，按任务需要选择。Codex 负责总体判断、关键取舍与结果核验。DeepSeek 可协助范围清楚的子任务。
+   - **推理档位**通常用 `medium` 或 `high`。DeepSeek 在子任务需要深度推理时可用 `xhigh`。Antigravity 日常使用 `medium` 或 `high`，模型后缀与推理档位对应。
+   - **对话延续**。跟进工作复用当前对话，保持主对话可持续使用。仅在确有需要时新开对话，后台执行与复核沿用任务对应的协作记录。
+1. **先发布分工计划**：收到适合多模型协同的任务时，先调用 `fusion_report_plan`，并在 Codex 对话中清晰写明：
+   - 分配了什么子任务给 **Antigravity**
+   - 分配了什么子任务给 **DeepSeek V4.1 Flash**
+   - 哪些由 **Codex 自身 / Codex 执行节点** 负责
+2. **共享上下文同步**：在派发前后使用 `fusion_shared_context` 维护关键约束、接口定义和结论；派发工具会自动将共享上下文注入各模型。
+3. **并行或分步派发**：使用 `fusion_dispatch` 或 `fusion_dispatch_parallel` 调度模型，并在对话里实时向用户播报各模型正在做什么（例如：`[Antigravity] 正在分析…`、`[DeepSeek V4.1 Flash] 已完成…`）。
+4. **同步文件修改与 Codex 插件调用**：当你亲自编辑了文件或调用了 Codex 插件（如 GitHub / Notion / Cloudflare 等），调用 `fusion_sync_event` 同步到主控制面板，让控制面板与共享上下文始终一致。
+5. **收尾汇报**：任务完成后调用 `fusion_report_plan`（`status: "idle"`），在 Codex 对话中给出完整汇总与修改文件清单。
 
-| 节点 | 常见分工 | 选型示例 |
-| --- | --- | --- |
-| `antigravity` | 复杂架构、深度推理、交互和视觉工作。复杂界面可以由 Neon 主导，Hydrogen 和 Neon 都可按任务选择。 | `gemini-4-neon-high` |
-| `deepseek-v4-1-flash` | 范围明确的检索、改写、审查和实现。可以直接修改分给它的界面组件、布局和样式，由 Codex 接入功能并验收。 | `person-deepseek-v4-1-flash-261017` |
-| `codex-worker` | 独立代码模块的功能实现、测试和验证。 | `gpt-6.2-sol` |
+## 按需工作流和提示词
 
-- **界面**：优先按任务挑选 DeepSeek、Neon 或 Hydrogen。Codex 可处理基础结构和简单界面改动。
-- **PPT**：简单演示可由 Codex 完成。一般优先考虑 DeepSeek，复杂视觉编排可考虑 Neon 或 Hydrogen。
-- **视频**：优先选择 Gemini Neon，脚本、分镜和镜头提示词可由 DeepSeek 协助。
-- **推理档位**：通常使用 `medium` 或 `high`。DeepSeek 在子任务需要深度推理时可用 `xhigh`。Antigravity 日常使用 `medium` 或 `high`，模型后缀与档位对应。主控的推理档位沿用当前会话设置。
+- 普通任务直接完成。只有第二份独立判断可能改变结论或发现重要遗漏时才考虑自动独立复核，提交 `trigger: "auto"` 和具体的 `selectionReason`。用户明确要求复核时按手动发起。遵循工作流页面的自动复核设置和本次任务限制。
+- 提示词可以由主模型直接通过 `fusion_prompt` 查阅、应用，也可以在原本就要派发且适用的子任务上设 `offerPrompts: true`。任一执行节点都可以选一种或跳过。简单任务不需要额外查询、派发或调用提示词。
 
-## 派发与同步
-
-1. 使用 `fusion_report_plan` 公布分工，写明模型 ID、推理档位、子任务和选择理由。
-2. 用 `fusion_shared_context` 同步关键约束和已确认结论。调用 `fusion_dispatch` 或 `fusion_dispatch_parallel` 时显式传入 `model` 和 `effort`。
-3. 用 `fusion_sync_event` 同步 Codex 直接完成的文件修改和插件调用。交付并验收后，用 `fusion_report_plan` 将状态更新为 `idle`。
-
-## 按需复核与提示词
-
-- 用户明确要求独立复核时，调用 `fusion_review` 并使用 `trigger: "manual"`。第二份判断有望改变结论或发现具体遗漏时，才考虑自动复核，并遵循设置填写选择理由。
-- 提示词按需使用。主控可通过 `fusion_prompt` 直接查阅。对子任务确有收益时，可以在派发中开启 `offerPrompts`，由执行节点自行选择一种或跳过。
-
-`fusion-omni` 的运行时调度指令由 [Codex 模型目录模板](fusion-hub/src/codex-catalog.mjs)生成。构建和验证流程见[贡献指南](CONTRIBUTING.md)。
+运行规则由 [模型目录生成器](fusion-hub/src/codex-catalog.mjs)写入 Codex 模型目录。启用步骤见 [README](README.md#在-codex-中启用自动分工)。

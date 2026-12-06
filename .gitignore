@@ -14,3 +14,7 @@ auth.json
 projects.json
 conversation-links.json
 fusion-models.json
+
+# Frontend test artifacts
+xpressclaw/frontend/playwright-report/
+xpressclaw/frontend/test-results/
