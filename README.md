@@ -1,4 +1,4 @@
-# Fusion
+# Fusion（Canary/The First Version）
 
 Fusion 是本机多模型协作工作台。它把 Codex、Antigravity 和豆包 CLI 的对话与工具操作放进统一界面，按项目整理，并提供一张可以交给模型修改的画布。
 
