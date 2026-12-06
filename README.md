@@ -7,7 +7,7 @@ Fusion 是本机多模型协作工作台。它把 Codex、Antigravity 和豆包 
 - 通过豆包 CLI 的只读列表和导出命令同步历史。Fusion 使用已知工作目录和配置映射自动归类，其余对话可在「未归类」里分配项目。
 - 画布支持形状、笔迹、连线、图层、选区交给模型和最多 160 个画布内指针。指针状态由 Fusion 在画布内同步。
 
-[贡献指南](CONTRIBUTING.md) · [安全问题报告](SECURITY.md) · [GPL-3.0 许可](LICENSE)
+[模型分工规则](AGENTS.md#模型自动分工) · [贡献指南](CONTRIBUTING.md) · [安全问题报告](SECURITY.md) · [GPL-3.0 许可](LICENSE)
 
 ## 从源码安装和启动
 
