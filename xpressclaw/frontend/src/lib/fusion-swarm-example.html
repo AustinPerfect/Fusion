@@ -1,0 +1,744 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="light dark" />
+<title>候鸟计划 · 项目协作面板</title>
+<style>
+	:root {
+		color-scheme: light;
+		--paper: #f2f0e9;
+		--card: #fdfcf8;
+		--ink: #1f242a;
+		--muted: #68706b;
+		--line: #e2ded2;
+		--line-strong: #cfcabb;
+		--accent: #2f5d4e;
+		--accent-soft: #e5ede7;
+		--amber: #9a6b1f;
+		--amber-soft: #f5ecd9;
+		--danger: #a4473b;
+		--danger-soft: #f6e6e2;
+		--info: #2f5b86;
+		--info-soft: #e6edf4;
+		--track: #eae6da;
+		--shadow: 0 1px 2px rgb(31 36 42 / 4%), 0 14px 34px -26px rgb(31 36 42 / 30%);
+	}
+
+	@media (prefers-color-scheme: dark) {
+		:root {
+			color-scheme: dark;
+			--paper: #121416;
+			--card: #1a1d1f;
+			--ink: #eceae4;
+			--muted: #9aa19d;
+			--line: #2c3032;
+			--line-strong: #3a3f41;
+			--accent: #8abda9;
+			--accent-soft: #22332c;
+			--amber: #d9ad66;
+			--amber-soft: #33291a;
+			--danger: #d68d82;
+			--danger-soft: #36211f;
+			--info: #8db4da;
+			--info-soft: #1e2c39;
+			--track: #262a2c;
+			--shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 14px 34px -26px rgb(0 0 0 / 60%);
+		}
+	}
+
+	* {
+		box-sizing: border-box;
+	}
+
+	body {
+		margin: 0;
+		background: var(--paper);
+		color: var(--ink);
+		font-family: "PingFang SC", "Hiragino Sans GB", "Source Han Sans SC", "Microsoft YaHei", system-ui, -apple-system, "Segoe UI", sans-serif;
+		font-size: 15px;
+		line-height: 1.65;
+		-webkit-font-smoothing: antialiased;
+	}
+
+	.page {
+		max-width: 900px;
+		margin: 0 auto;
+		padding: 40px 28px 64px;
+	}
+
+	/* ---------- 页首 ---------- */
+
+	.hero {
+		padding-bottom: 4px;
+	}
+
+	.masthead {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+	}
+
+	.brand {
+		display: inline-flex;
+		align-items: center;
+		gap: 9px;
+		color: var(--muted);
+		font-size: 12.5px;
+		letter-spacing: 0.02em;
+	}
+
+	.brand-mark {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 26px;
+		height: 26px;
+		border-radius: 7px;
+		background: var(--accent-soft);
+		color: var(--accent);
+		font-size: 13px;
+		font-weight: 700;
+	}
+
+	.readonly {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		color: var(--muted);
+		font-size: 11.5px;
+		white-space: nowrap;
+	}
+
+	.readonly-dot {
+		width: 6px;
+		height: 6px;
+		border-radius: 50%;
+		background: var(--accent);
+	}
+
+	.eyebrow {
+		margin: 30px 0 10px;
+		color: var(--muted);
+		font-size: 11.5px;
+		letter-spacing: 0.12em;
+	}
+
+	h1 {
+		margin: 0;
+		font-size: clamp(27px, 4.4vw, 37px);
+		font-weight: 700;
+		line-height: 1.24;
+		letter-spacing: -0.02em;
+	}
+
+	.lede {
+		max-width: 660px;
+		margin: 14px 0 0;
+		color: var(--muted);
+		font-size: 15px;
+		line-height: 1.8;
+	}
+
+	.meta {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 10px 30px;
+		margin: 20px 0 0;
+		padding-top: 15px;
+		border-top: 1px dashed var(--line-strong);
+	}
+
+	.meta > div {
+		display: flex;
+		align-items: baseline;
+		gap: 8px;
+	}
+
+	.meta dt {
+		color: var(--muted);
+		font-size: 11px;
+		letter-spacing: 0.06em;
+	}
+
+	.meta dd {
+		margin: 0;
+		font-size: 12.5px;
+		font-weight: 600;
+		font-variant-numeric: tabular-nums;
+	}
+
+	/* ---------- 通用面板 ---------- */
+
+	.panel {
+		margin-top: 24px;
+		padding: 22px;
+		border: 1px solid var(--line);
+		border-radius: 14px;
+		background: var(--card);
+		box-shadow: var(--shadow);
+	}
+
+	.section-head,
+	.panel-head {
+		display: flex;
+		align-items: flex-end;
+		justify-content: space-between;
+		gap: 12px;
+	}
+
+	h2 {
+		margin: 0;
+		font-size: 16px;
+		font-weight: 700;
+		letter-spacing: 0.01em;
+	}
+
+	.section-note {
+		color: var(--muted);
+		font-size: 11.5px;
+		white-space: nowrap;
+	}
+
+	.panel-sub {
+		margin: 3px 0 0;
+		color: var(--muted);
+		font-size: 11.5px;
+	}
+
+	/* ---------- 概览 ---------- */
+
+	.stats {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 10px;
+		margin-top: 16px;
+	}
+
+	.stat {
+		padding: 14px 15px 13px;
+		border: 1px solid var(--line);
+		border-radius: 10px;
+		background: var(--paper);
+	}
+
+	.stat-label {
+		margin: 0;
+		color: var(--muted);
+		font-size: 11.5px;
+	}
+
+	.stat-value {
+		margin: 7px 0 2px;
+		font-size: 27px;
+		font-weight: 700;
+		line-height: 1.1;
+		letter-spacing: -0.03em;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.stat-value span {
+		margin-left: 3px;
+		color: var(--muted);
+		font-size: 12px;
+		font-weight: 500;
+		letter-spacing: 0;
+	}
+
+	.stat-note {
+		margin: 0;
+		color: var(--muted);
+		font-size: 11.5px;
+		line-height: 1.5;
+	}
+
+	.stat-risk .stat-value {
+		color: var(--danger);
+	}
+
+	/* ---------- 进度 ---------- */
+
+	.percent {
+		margin: 0;
+		color: var(--accent);
+		font-size: 21px;
+		font-weight: 700;
+		line-height: 1;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.track {
+		height: 8px;
+		margin-top: 16px;
+		border-radius: 999px;
+		background: var(--track);
+		overflow: hidden;
+	}
+
+	.track-fill {
+		width: 62%;
+		height: 100%;
+		border-radius: inherit;
+		background: var(--accent);
+	}
+
+	.milestones {
+		margin: 14px 0 0;
+		padding: 0;
+		list-style: none;
+	}
+
+	.milestones li {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 10px 12px;
+		padding: 12px 0;
+		border-top: 1px solid var(--line);
+	}
+
+	.milestone-index {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 26px;
+		height: 26px;
+		flex: none;
+		border-radius: 8px;
+		background: var(--paper);
+		color: var(--muted);
+		font-size: 10.5px;
+		font-weight: 600;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.milestone-main {
+		flex: 1 1 220px;
+		min-width: 0;
+	}
+
+	.milestone-title {
+		margin: 0;
+		font-size: 13.5px;
+		font-weight: 600;
+	}
+
+	.milestone-note {
+		margin: 2px 0 0;
+		color: var(--muted);
+		font-size: 11.5px;
+	}
+
+	.state {
+		margin-left: auto;
+		padding: 2px 9px;
+		border-radius: 999px;
+		font-size: 11px;
+		font-weight: 600;
+		white-space: nowrap;
+	}
+
+	.state-done {
+		background: var(--accent-soft);
+		color: var(--accent);
+	}
+
+	.state-doing {
+		background: var(--amber-soft);
+		color: var(--amber);
+	}
+
+	.state-todo {
+		border: 1px solid var(--line);
+		color: var(--muted);
+	}
+
+	/* ---------- 任务 ---------- */
+
+	.task-list {
+		margin: 12px 0 0;
+		padding: 0;
+		list-style: none;
+	}
+
+	.task {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 9px 18px;
+		padding: 13px 0;
+		border-top: 1px solid var(--line);
+	}
+
+	.task-main {
+		flex: 1 1 240px;
+		min-width: 0;
+	}
+
+	.task-title {
+		margin: 0;
+		font-size: 13.5px;
+		font-weight: 600;
+	}
+
+	.task-sub {
+		margin: 3px 0 0;
+		color: var(--muted);
+		font-size: 11.5px;
+	}
+
+	.task-tail {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px 14px;
+		margin-left: auto;
+	}
+
+	.owner {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		color: var(--muted);
+		font-size: 11.5px;
+	}
+
+	.avatar {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 22px;
+		height: 22px;
+		flex: none;
+		border-radius: 50%;
+		background: var(--accent-soft);
+		color: var(--accent);
+		font-size: 10.5px;
+		font-weight: 700;
+	}
+
+	.due {
+		color: var(--muted);
+		font-size: 11.5px;
+		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
+	}
+
+	.pill {
+		padding: 2px 9px;
+		border-radius: 999px;
+		font-size: 11px;
+		font-weight: 600;
+		white-space: nowrap;
+	}
+
+	.pill-doing {
+		background: var(--amber-soft);
+		color: var(--amber);
+	}
+
+	.pill-wait {
+		background: var(--info-soft);
+		color: var(--info);
+	}
+
+	.pill-todo {
+		border: 1px solid var(--line);
+		color: var(--muted);
+	}
+
+	/* ---------- 风险 ---------- */
+
+	.focus-list {
+		display: grid;
+		gap: 10px;
+		margin: 14px 0 0;
+		padding: 0;
+		list-style: none;
+	}
+
+	.focus-list li {
+		display: flex;
+		align-items: flex-start;
+		gap: 10px;
+		padding: 12px 14px;
+		border: 1px solid var(--line);
+		border-radius: 10px;
+	}
+
+	.tag {
+		flex: none;
+		padding: 1px 6px;
+		border-radius: 6px;
+		font-size: 11px;
+		font-weight: 700;
+	}
+
+	.tag-high {
+		background: var(--danger-soft);
+		color: var(--danger);
+	}
+
+	.tag-mid {
+		background: var(--amber-soft);
+		color: var(--amber);
+	}
+
+	.focus-main p {
+		margin: 0;
+		font-size: 13px;
+		font-weight: 600;
+		line-height: 1.55;
+	}
+
+	.focus-main .focus-note {
+		margin-top: 2px;
+		color: var(--muted);
+		font-size: 11.5px;
+		font-weight: 400;
+	}
+
+	/* ---------- 页脚 ---------- */
+
+	.footer {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: space-between;
+		gap: 8px 18px;
+		margin-top: 28px;
+		padding-top: 14px;
+		border-top: 1px solid var(--line);
+		color: var(--muted);
+		font-size: 11.5px;
+	}
+
+	/* ---------- 响应式 ---------- */
+
+	@media (max-width: 720px) {
+		.page {
+			padding: 28px 16px 44px;
+		}
+
+		.panel {
+			padding: 18px 16px;
+			border-radius: 12px;
+		}
+
+		.stats {
+			grid-template-columns: 1fr;
+		}
+
+		.stat {
+			padding: 12px 14px;
+		}
+
+		.stat-value {
+			font-size: 23px;
+		}
+
+		.task-tail {
+			margin-left: 0;
+			width: 100%;
+			justify-content: flex-start;
+		}
+
+		.section-head,
+		.panel-head {
+			align-items: flex-start;
+		}
+	}
+
+	@media (max-width: 460px) {
+		h1 {
+			font-size: 25px;
+		}
+
+		.lede {
+			font-size: 14px;
+		}
+
+		.masthead {
+			align-items: flex-start;
+		}
+
+		.percent {
+			font-size: 19px;
+		}
+	}
+</style>
+</head>
+<body>
+<main class="page">
+	<header class="hero" data-swarm-step="1">
+		<div class="masthead" data-swarm-step="2">
+			<span class="brand"><span class="brand-mark" aria-hidden="true">栖</span>栖木 · 项目协作</span>
+			<span class="readonly"><span class="readonly-dot" aria-hidden="true"></span>只读预览</span>
+		</div>
+
+		<p class="eyebrow" data-swarm-step="3">知识运营 · 2026 冬季迭代</p>
+		<h1 data-swarm-step="4">候鸟计划 · 知识库迁移</h1>
+		<p class="lede" data-swarm-step="5">
+			把三个团队散落在文档、表格与邮件里的知识资产，收拢进一套可检索、可继承权限的统一空间。
+			项目目前处于第二阶段，迁移映射正在逐项校对。
+		</p>
+
+		<dl class="meta" data-swarm-step="6">
+			<div><dt>负责人</dt><dd>林知遥</dd></div>
+			<div><dt>周期</dt><dd>11.18 – 01.15</dd></div>
+			<div><dt>上次同步</dt><dd>12 月 5 日 18:40</dd></div>
+		</dl>
+	</header>
+
+	<section class="panel" aria-labelledby="overview-title" data-swarm-step="7">
+		<div class="section-head" data-swarm-step="8">
+			<h2 id="overview-title">项目概览</h2>
+			<span class="section-note">最近 7 天</span>
+		</div>
+
+		<div class="stats">
+			<article class="stat" data-swarm-step="9">
+				<p class="stat-label">整体完成度</p>
+				<p class="stat-value">62<span>%</span></p>
+				<p class="stat-note">24 / 38 项任务已关闭</p>
+			</article>
+			<article class="stat" data-swarm-step="10">
+				<p class="stat-label">本周推进</p>
+				<p class="stat-value">7<span>项</span></p>
+				<p class="stat-note">较上周多完成 2 项</p>
+			</article>
+			<article class="stat stat-risk" data-swarm-step="11">
+				<p class="stat-label">待决风险</p>
+				<p class="stat-value">3<span>项</span></p>
+				<p class="stat-note">1 项需在演练前确认</p>
+			</article>
+		</div>
+	</section>
+
+	<section class="panel" aria-labelledby="progress-title" data-swarm-step="12">
+		<div class="panel-head" data-swarm-step="13">
+			<div>
+				<h2 id="progress-title">阶段进度</h2>
+				<p class="panel-sub">按迁移流程拆分，共三个阶段</p>
+			</div>
+			<p class="percent">62%</p>
+		</div>
+
+		<div class="track" role="progressbar" aria-label="迁移整体进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="62" data-swarm-step="14">
+			<div class="track-fill"></div>
+		</div>
+
+		<ol class="milestones">
+			<li data-swarm-step="15">
+				<span class="milestone-index">01</span>
+				<div class="milestone-main">
+					<p class="milestone-title">资产盘点与去重</p>
+					<p class="milestone-note">11 月 28 日完成 · 清理 1,284 份重复文档</p>
+				</div>
+				<span class="state state-done">已完成</span>
+			</li>
+			<li data-swarm-step="16">
+				<span class="milestone-index">02</span>
+				<div class="milestone-main">
+					<p class="milestone-title">目录结构与权限映射</p>
+					<p class="milestone-note">12 个项目目录已定稿，剩余 5 个在复核</p>
+				</div>
+				<span class="state state-doing">进行中</span>
+			</li>
+			<li data-swarm-step="17">
+				<span class="milestone-index">03</span>
+				<div class="milestone-main">
+					<p class="milestone-title">迁移演练与验收</p>
+					<p class="milestone-note">计划 12 月 22 日启动，分两轮灰度</p>
+				</div>
+				<span class="state state-todo">待开始</span>
+			</li>
+		</ol>
+	</section>
+
+	<section class="panel" aria-labelledby="tasks-title" data-swarm-step="18">
+		<div class="section-head" data-swarm-step="19">
+			<h2 id="tasks-title">本周任务</h2>
+			<span class="section-note">4 项待推进</span>
+		</div>
+
+		<ul class="task-list">
+			<li class="task" data-swarm-step="20">
+				<div class="task-main">
+					<p class="task-title">校对迁移映射表</p>
+					<p class="task-sub">映射 2.1 · 子任务 5 / 8</p>
+				</div>
+				<div class="task-tail">
+					<span class="owner"><span class="avatar" aria-hidden="true">周</span>周叙</span>
+					<span class="due">12.09 截止</span>
+					<span class="pill pill-doing">进行中</span>
+				</div>
+			</li>
+			<li class="task" data-swarm-step="21">
+				<div class="task-main">
+					<p class="task-title">权限组抽样复核</p>
+					<p class="task-sub">抽查 3 个团队 · 已提交 14 份样本</p>
+				</div>
+				<div class="task-tail">
+					<span class="owner"><span class="avatar" aria-hidden="true">郑</span>郑岚</span>
+					<span class="due">12.08 截止</span>
+					<span class="pill pill-wait">待确认</span>
+				</div>
+			</li>
+			<li class="task" data-swarm-step="22">
+				<div class="task-main">
+					<p class="task-title">旧文档冻结通知</p>
+					<p class="task-sub">覆盖 6 个共享空间 · 草稿待审</p>
+				</div>
+				<div class="task-tail">
+					<span class="owner"><span class="avatar" aria-hidden="true">林</span>林知遥</span>
+					<span class="due">12.10 截止</span>
+					<span class="pill pill-todo">未开始</span>
+				</div>
+			</li>
+			<li class="task" data-swarm-step="23">
+				<div class="task-main">
+					<p class="task-title">演练环境准备</p>
+					<p class="task-sub">隔离空间与回滚脚本 · 3 项检查中 2 项通过</p>
+				</div>
+				<div class="task-tail">
+					<span class="owner"><span class="avatar" aria-hidden="true">陈</span>陈砚</span>
+					<span class="due">12.12 截止</span>
+					<span class="pill pill-doing">进行中</span>
+				</div>
+			</li>
+		</ul>
+	</section>
+
+	<section class="panel" aria-labelledby="focus-title" data-swarm-step="24">
+		<div class="section-head" data-swarm-step="25">
+			<h2 id="focus-title">风险与关注</h2>
+			<span class="section-note">来自 12 月 5 日评审</span>
+		</div>
+
+		<ul class="focus-list">
+			<li data-swarm-step="26">
+				<span class="tag tag-high">高</span>
+				<div class="focus-main">
+					<p>权限继承规则存在两处历史例外</p>
+					<p class="focus-note">涉及外部协作目录，需在迁移演练前与法务确认处理口径。</p>
+				</div>
+			</li>
+			<li data-swarm-step="27">
+				<span class="tag tag-mid">中</span>
+				<div class="focus-main">
+					<p>三个团队的归档命名口径尚未统一</p>
+					<p class="focus-note">已安排 12 月 8 日对齐会，先冻结新增目录再补历史例外。</p>
+				</div>
+			</li>
+		</ul>
+	</section>
+
+	<footer class="footer" data-swarm-step="28">
+		<span>界面示例 · 项目与数据均为虚构</span>
+		<span>栖木工作室 · 只读演示</span>
+	</footer>
+</main>
+</body>
+</html>

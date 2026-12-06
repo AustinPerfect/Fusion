@@ -1,0 +1,233 @@
+import { fork } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { conversationId, isBackgroundPrompt } from './history-identity.mjs';
+import { fileURLToPath } from 'node:url';
+import { nowIso, store } from './state.mjs';
+import { canonicalConversation, linksForView, recordWorkOrigins } from './conversation-links.mjs';
+import { stripMemoryCitation, visibleConversationMessage } from './conversation-content.mjs';
+
+const workerFile = fileURLToPath(new URL('./history-sources.mjs', import.meta.url));
+const sources = {
+	codex: { label: 'Codex', lead: 'codex-worker' },
+	'antigravity-desktop': { label: 'Antigravity 桌面版', lead: 'antigravity' },
+	'antigravity-cli': { label: 'Antigravity CLI', lead: 'antigravity' },
+	doubao: { label: '豆包 CLI', lead: 'deepseek-v4-1-flash' },
+};
+let job = null;
+let worker = null;
+let mirrorJob = null;
+const mirrorFailures = new Map();
+const refreshing = new Map();
+
+export const isImportedChat = (id) => /^history-[a-f0-9]{32}$/.test(id);
+
+function backgroundIds() {
+	const ids = new Set(Object.keys(store.state.backgroundSessions));
+	for (const run of store.state.delegations) {
+		if (!run.nativeSessionId) continue;
+		if (run.workerId === 'codex-worker') ids.add(conversationId('codex', run.nativeSessionId));
+		if (run.workerId === 'antigravity') ids.add(conversationId('antigravity-cli', run.nativeSessionId));
+		if (run.workerId === 'deepseek-v4-1-flash') ids.add(conversationId('doubao', run.nativeSessionId));
+	}
+	return ids;
+}
+
+export function isBackgroundConversation(entry, ids = store.state.backgroundSessions) {
+	if (!entry.imported) return false;
+	const first = store.state.conversationMessages[entry.id]?.find((message) => message.metadata?.imported && message.sender_type === 'user');
+	return (ids instanceof Set ? ids.has(entry.id) : Boolean(ids[entry.id]))
+		|| isBackgroundPrompt(entry.title) || isBackgroundPrompt(first?.content);
+}
+
+export function rememberBackgroundSession(worker, nativeId) {
+	const source = { 'codex-worker': 'codex', antigravity: 'antigravity-cli', 'deepseek-v4-1-flash': 'doubao' }[worker];
+	if (!source || typeof nativeId !== 'string' || !nativeId) return;
+	const id = conversationId(source, nativeId);
+	if (store.state.backgroundSessions[id]) return;
+	store.state.backgroundSessions[id] = true;
+	store.bumpRevision('conversations');
+}
+
+function messageKey(role, body, attachments) {
+	return createHash('sha256').update(JSON.stringify([role, body.trim(), attachments || 0])).digest('hex');
+}
+
+function mergeMessages(id, source, label, lead, delivered) {
+	const previous = store.state.conversationMessages[id] ?? [];
+	const imported = new Map();
+	let highest = 0;
+	const local = [];
+	for (const message of previous) {
+		highest = Math.max(highest, message.id);
+		if (!message.metadata?.imported) {
+			local.push(message);
+			continue;
+		}
+		const key = messageKey(message.sender_type, visibleConversationMessage(message).content, message.metadata.attachments);
+		const matches = imported.get(key) ?? [];
+		matches.push(message);
+		imported.set(key, matches);
+	}
+	const result = [];
+	let localIndex = 0;
+	for (const message of delivered) {
+		const user = message.role === 'user';
+		const sender_type = user ? 'user' : 'agent';
+		const content = user ? message.text : stripMemoryCitation(message.text);
+		const previousMessage = imported.get(messageKey(sender_type, content, message.attachments))?.shift();
+		const created_at = message.at || previousMessage?.created_at || null;
+		while (local[localIndex] && created_at && local[localIndex].created_at < created_at) result.push(local[localIndex++]);
+		result.push({
+			id: previousMessage?.id ?? ++highest, conversation_id: id, sender_type,
+			sender_id: user ? 'user' : source === 'codex' ? 'codex-orchestrator' : lead,
+			sender_name: user ? '你' : label,
+			content, message_type: user ? 'message' : 'response',
+			linked_task_id: null, created_at,
+			metadata: { imported: true, attachments: message.attachments, ...(message.trace ? { codexTrace: message.trace } : {}) },
+		});
+	}
+	return result.concat(local.slice(localIndex));
+}
+
+function writeConversation(record) {
+	const id = conversationId(record.source, record.id);
+	const previous = store.state.conversations.find((entry) => entry.id === id);
+	if (previous && ((!record.signature && record.source !== 'codex') || (previous.imported?.signature && previous.imported.signature === record.signature)
+		|| (previous.imported?.sourceVersion ?? 0) > (record.sourceVersion ?? 0))) return 'existing';
+	const { label, lead } = sources[record.source];
+	const created = record.createdAt || record.messages.find((message) => message.at)?.at || record.updatedAt || nowIso();
+	const updated = [record.updatedAt, record.messages.findLast((message) => message.at)?.at, created].filter(Boolean).sort().at(-1);
+	const messages = mergeMessages(id, record.source, label, lead, record.messages);
+	const lastLocal = messages.findLast((message) => !message.metadata?.imported);
+	const lastActivity = lastLocal?.created_at > updated ? lastLocal.created_at : updated;
+	const entry = previous ?? { id, project_id: 'fusion-main', icon: null, created_at: created, participants: [] };
+	Object.assign(entry, {
+		title: record.title, updated_at: lastActivity, last_message_at: lastActivity,
+		imported: { source: record.source, label, archived: record.archived, sourceUpdatedAt: updated,
+			syncedAt: nowIso(), signature: record.signature, sourceVersion: record.sourceVersion, workspace: record.cwd ?? null },
+	});
+	if (!previous) store.state.conversations.push(entry);
+	store.state.conversationMessages[id] = messages;
+	if (record.source === 'codex') {
+		try { recordWorkOrigins(id, messages); }
+		catch (error) { console.warn('[fusion-history] 任务关联暂时无法写入:', error.message); }
+	}
+	store.state.chatRooms[id] ??= {
+		id, lead, workspace: record.cwd || store.state.workspace, notes: '', turns: [], sessions: {},
+	};
+	store.bumpRevision('conversations');
+	return previous ? 'updated' : 'imported';
+}
+
+export function listHistory({ query = '', source = 'all', offset = 0 }) {
+	const normalized = query.trim().slice(0, 200).toLocaleLowerCase();
+	const hidden = backgroundIds();
+	const config = linksForView();
+	const results = store.state.conversations
+		.filter((conversation) => {
+			if (!conversation.imported || isBackgroundConversation(conversation, hidden)) return false;
+			if (canonicalConversation(conversation.id, config) !== conversation.id) return false;
+			if (source !== 'all' && conversation.imported.source !== source) return false;
+			return !normalized || conversation.title.toLocaleLowerCase().includes(normalized);
+		})
+		.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+	return {
+		total: results.length, job, mirror: mirrorJob,
+		conversations: results.slice(offset, offset + 40).map((entry) => ({
+			id: entry.id, title: entry.title, updatedAt: entry.updated_at,
+			source: entry.imported.source, label: entry.imported.label, archived: entry.imported.archived, syncedAt: entry.imported.syncedAt,
+			messageCount: store.state.conversationMessages[entry.id]?.length || 0,
+		})),
+	};
+}
+
+function runImport(source, { live = false, target = null } = {}) {
+	const stats = {
+		status: 'running', source, discovered: 0, imported: 0, updated: 0, existing: 0, empty: 0, unavailable: 0,
+		sourceErrors: [], startedAt: nowIso(),
+	};
+	const known = Object.fromEntries(store.state.conversations.filter((entry) => entry.imported)
+		.map((entry) => [entry.id, { signature: entry.imported.signature, updatedAt: entry.imported.sourceUpdatedAt || entry.updated_at }]));
+	if (live && !target) {
+		for (const [id, failure] of mirrorFailures) {
+			if (failure.retryAfter > Date.now()) known[id] = { signature: failure.signature };
+			else mirrorFailures.delete(id);
+		}
+	}
+	const child = fork(workerFile, [source], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+	let resolve;
+	const done = new Promise((finish) => { resolve = finish; });
+	child.on('message', (message) => {
+		if (message.type === 'discovered') stats.discovered += message.count;
+		else if (message.type === 'conversation') {
+			const id = conversationId(message.source, message.id);
+			mirrorFailures.delete(id);
+			stats[writeConversation(message)] += 1;
+		} else if (message.type === 'existing') stats.existing += 1;
+		else if (message.type === 'background') {
+			rememberBackgroundSession(sources[message.source].lead, message.id);
+		} else if (message.type === 'skipped') {
+			stats[message.unavailable ? 'unavailable' : 'empty'] += 1;
+			if (live && !target && message.id && message.signature) {
+				mirrorFailures.set(conversationId(message.source, message.id), { signature: message.signature, retryAfter: Date.now() + 120_000 });
+			}
+		} else if (message.type === 'source-error') stats.sourceErrors.push(sources[message.source].label);
+	});
+	const finish = (status) => {
+		if (stats.status !== 'running') return;
+		clearTimeout(timeout);
+		if (stats.imported || stats.updated) {
+			try { store.saveNow(); }
+			catch { status = 'failed'; }
+		}
+		stats.status = status;
+		stats.finishedAt = nowIso();
+		resolve(stats);
+	};
+	const timeout = setTimeout(() => { child.kill(); finish('failed'); }, target ? 45_000 : live ? 180_000 : 1_200_000);
+	child.once('error', () => finish('failed'));
+	child.once('close', (code) => finish(code === 0 && !stats.sourceErrors.length ? 'completed' : 'failed'));
+	child.send({ known, background: [...backgroundIds()], live, target }, (error) => {
+		if (error) { child.kill(); finish('failed'); }
+	});
+	return { stats, done };
+}
+
+export function startHistoryImport(source) {
+	if (worker) return job;
+	worker = runImport(source);
+	job = worker.stats;
+	void worker.done.then(() => { worker = null; });
+	return job;
+}
+
+export function startCodexMirror() {
+	if (process.env.FUSION_CODEX_SYNC === 'off') return;
+	const poll = async () => {
+		const run = runImport('codex', { live: true });
+		mirrorJob = run.stats;
+		await run.done;
+		setTimeout(poll, 12_000).unref();
+	};
+	setTimeout(poll, 1_500).unref();
+}
+
+export function startProviderMirrors() {
+	if (process.env.FUSION_PROVIDER_SYNC === 'off') return;
+	const poll = async () => {
+		if (!worker) await Promise.all(['antigravity', 'doubao'].map((source) => runImport(source, { live: true }).done));
+		setTimeout(poll, 90_000).unref();
+	};
+	setTimeout(poll, 2_500).unref();
+}
+
+export async function refreshCodexConversation(id) {
+	const entry = store.state.conversations.find((conversation) => conversation.id === id);
+	if (entry?.imported?.source !== 'codex') return;
+	if (!refreshing.has(id)) {
+		const run = runImport('codex', { live: true, target: id });
+		refreshing.set(id, run.done.finally(() => refreshing.delete(id)));
+	}
+	// Keep the imported copy usable when the original has been moved or is unavailable.
+	await refreshing.get(id);
+}

@@ -1,0 +1,197 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { agents, fusionWorkflows, workflows } from '$lib/api';
+	import type { Agent } from '$lib/api';
+	import {
+		BLANK_WORKFLOW_TEMPLATE,
+		WORKFLOW_TEMPLATES,
+		renderWorkflowTemplate,
+		uniqueWorkflowName,
+		workflowTemplate,
+		type WorkflowTemplateDefinition,
+	} from '$lib/workflows/templates';
+
+	type SelectedTemplateId = WorkflowTemplateDefinition['id'];
+
+	let agentList = $state<Agent[]>([]);
+	let existingNames = $state(new Set<string>());
+	let selectedTemplateId = $state<SelectedTemplateId>('goal-loop');
+	let workflowName = $state(workflowTemplate('goal-loop').defaultName);
+	let scheduleAgentId = $state('');
+	let scheduleCron = $state('');
+	let loading = $state(true);
+	let creating = $state(false);
+	let error = $state('');
+	let previewOnly = $state(false);
+	let selectedTemplate = $derived(workflowTemplate(selectedTemplateId));
+	let canCreate = $derived(Boolean(
+		workflowName.trim()
+		&& !creating
+		&& !previewOnly
+		&& (!selectedTemplate.schedule || (scheduleAgentId && scheduleCron.trim())),
+	));
+
+	onMount(async () => {
+		try {
+			const [existing, sessions, fusionOptions] = await Promise.all([
+				workflows.list(), agents.list(), fusionWorkflows.options().catch(() => null),
+			]);
+			previewOnly = fusionOptions !== null;
+			existingNames = new Set(existing.map((workflow) => workflow.name));
+			agentList = sessions;
+			scheduleAgentId = sessions[0]?.id ?? '';
+			workflowName = uniqueWorkflowName(selectedTemplate.defaultName, existingNames);
+		} catch (cause) {
+			error = cause instanceof Error ? cause.message : String(cause);
+		} finally {
+			loading = false;
+		}
+	});
+
+	function chooseTemplate(id: SelectedTemplateId) {
+		const definition = workflowTemplate(id);
+		selectedTemplateId = id;
+		workflowName = uniqueWorkflowName(definition.defaultName, existingNames);
+		scheduleCron = definition.schedule?.defaultCron ?? '';
+		error = '';
+	}
+
+	function agentLabel(agent: Agent): string {
+		return agent.title || agent.name;
+	}
+
+	async function createWorkflow() {
+		if (!canCreate) return;
+		creating = true;
+		error = '';
+		try {
+			const name = workflowName.trim();
+			const yaml = renderWorkflowTemplate(selectedTemplate, name, {
+				scheduleAgentId,
+				scheduleCron,
+			});
+			const workflow = await workflows.create({
+				name,
+				description: selectedTemplate.apiDescription,
+				yaml_content: yaml,
+			});
+			goto(`/workflows/${workflow.id}`);
+		} catch (cause) {
+			error = cause instanceof Error ? cause.message : String(cause);
+		} finally {
+			creating = false;
+		}
+	}
+</script>
+
+<div class="mx-auto w-full max-w-5xl space-y-5 p-4 sm:p-6">
+	<div class="flex flex-wrap items-end justify-between gap-3">
+		<div>
+			<a href="/automations" class="text-xs text-muted-foreground hover:text-foreground">← 自动化</a>
+			<h1 class="mt-2 text-2xl font-bold">{previewOnly ? '工作流模板' : '新建工作流'}</h1>
+			<p class="mt-1 text-sm text-muted-foreground">选择一种多模型协作方式，查看步骤和节点分工。</p>
+		</div>
+		{#if !previewOnly}
+		<button
+			type="button"
+			data-start-blank
+			aria-pressed={selectedTemplateId === 'blank'}
+			onclick={() => chooseTemplate('blank')}
+			class="rounded-md border px-3 py-1.5 text-xs font-medium transition-colors {selectedTemplateId === 'blank' ? 'border-primary bg-primary/10 text-foreground' : 'border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground'}"
+		>
+			+ 空白模板
+		</button>
+		{/if}
+	</div>
+
+	{#if loading}
+		<div class="text-sm text-muted-foreground">正在载入执行节点…</div>
+	{:else if agentList.length === 0}
+		<div class="rounded-xl border border-dashed border-border bg-card p-8 text-center">
+			<h2 class="text-base font-semibold">工作流需要至少一个执行节点</h2>
+			<p class="mt-2 text-sm text-muted-foreground">创建节点后，可为工作流中的步骤分配执行者。</p>
+			<a href="/setup?mode=add-session" class="mt-4 inline-flex rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground">创建节点</a>
+		</div>
+	{:else}
+		{#if previewOnly}
+			<p class="rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">
+				此处可浏览通用模板。Fusion 的内置工作流可在<a href="/dashboard?tab=reviews" class="ml-1 text-primary underline">独立复核</a>中运行。
+			</p>
+		{/if}
+		<div data-workflow-template-gallery class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+			{#each WORKFLOW_TEMPLATES as candidate}
+				<button
+					type="button"
+					data-workflow-template-card={candidate.id}
+					aria-pressed={selectedTemplateId === candidate.id}
+					onclick={() => chooseTemplate(candidate.id)}
+					class="min-h-28 rounded-xl border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring {selectedTemplateId === candidate.id ? 'border-primary bg-primary/10 shadow-sm' : 'border-border bg-card hover:border-primary/40 hover:bg-accent/30'}"
+				>
+					<div class="flex items-start justify-between gap-2">
+						<div class="text-sm font-semibold leading-snug">{candidate.title}</div>
+						{#if selectedTemplateId === candidate.id}
+							<span class="shrink-0 rounded-full bg-primary px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-primary-foreground">已选</span>
+						{:else if candidate.schedule}
+							<span class="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[9px] font-medium uppercase tracking-wide text-muted-foreground">定时模板</span>
+						{/if}
+					</div>
+					<p class="mt-1.5 text-xs leading-relaxed text-muted-foreground">{candidate.description}</p>
+				</button>
+			{/each}
+		</div>
+
+		<div class="space-y-4 rounded-xl border border-border bg-card p-4 sm:p-5">
+			<div class="flex flex-wrap items-start justify-between gap-2">
+				<div>
+					<div class="text-sm font-semibold">{selectedTemplate.title}</div>
+					<p class="mt-0.5 text-xs text-muted-foreground">{selectedTemplate.description}</p>
+				</div>
+				{#if selectedTemplateId === 'blank'}
+					<span class="rounded-full border border-border px-2 py-0.5 text-[10px] text-muted-foreground">单步模板</span>
+				{/if}
+			</div>
+
+			{#if !previewOnly}
+				<div>
+					<label for="workflow-name" class="mb-1 block text-xs font-medium text-muted-foreground">名称</label>
+					<input id="workflow-name" bind:value={workflowName} class="w-full rounded-md border border-input bg-background px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring" />
+				</div>
+			{/if}
+
+			{#if selectedTemplate.schedule && !previewOnly}
+				<div data-template-schedule class="grid gap-3 rounded-lg border border-sky-500/25 bg-sky-500/5 p-3 sm:grid-cols-2">
+					<div class="sm:col-span-2">
+						<div class="text-xs font-medium">自动调度</div>
+						<p class="mt-1 text-xs leading-relaxed text-muted-foreground">{selectedTemplate.schedule.description} 创建后默认启用，可在「输入与触发」中修改或暂停。</p>
+					</div>
+					<label for="schedule-cron" class="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+						Cron · 服务端时间
+						<input id="schedule-cron" aria-label="工作流运行时间" bind:value={scheduleCron} class="mt-1 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs normal-case tracking-normal text-foreground outline-none focus:ring-1 focus:ring-ring" />
+					</label>
+					<label for="schedule-agent" class="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+						自动运行的执行节点
+						<select id="schedule-agent" aria-label="定时任务执行节点" bind:value={scheduleAgentId} class="mt-1 w-full rounded-md border border-input bg-background px-3 py-2 text-xs normal-case tracking-normal text-foreground outline-none focus:ring-1 focus:ring-ring">
+							{#each agentList as agent}<option value={agent.id}>{agentLabel(agent)}</option>{/each}
+						</select>
+					</label>
+				</div>
+			{/if}
+
+			<div class="rounded-lg border border-border/70 bg-background/50 p-3">
+				<div class="text-xs font-medium">执行节点分工</div>
+				<p class="mt-1 text-xs leading-relaxed text-muted-foreground">{selectedTemplate.roleGuidance}</p>
+			</div>
+
+			{#if error}<p class="text-xs text-destructive">{error}</p>{/if}
+			<div class="flex justify-end gap-2">
+				<a href="/automations" class="rounded-md border border-border px-4 py-2 text-sm hover:bg-accent">返回自动化</a>
+				{#if !previewOnly}
+					<button onclick={createWorkflow} disabled={!canCreate} class="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50">
+						{creating ? '正在创建…' : selectedTemplate.schedule ? '创建定时工作流' : '创建工作流'}
+					</button>
+				{/if}
+			</div>
+		</div>
+	{/if}
+</div>

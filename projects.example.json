@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "projects": [],
+  "manual": [
+    {
+      "id": "project-aurora",
+      "name": "Aurora Studio",
+      "roots": ["/absolute/path/to/aurora"],
+      "sources": []
+    }
+  ],
+  "assignments": {},
+  "doubao": [
+    {
+      "id": "aurora",
+      "name": "Aurora Studio",
+      "roots": ["/absolute/path/to/aurora"],
+      "sessions": []
+    }
+  ]
+}

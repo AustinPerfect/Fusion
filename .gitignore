@@ -1,0 +1,16 @@
+.DS_Store
+node_modules/
+.svelte-kit/
+build/
+.fusion-*/
+.fusion-hub/
+runtime/
+*.app/
+*.log
+*.sqlite*
+*.db
+.env*
+auth.json
+projects.json
+conversation-links.json
+fusion-models.json

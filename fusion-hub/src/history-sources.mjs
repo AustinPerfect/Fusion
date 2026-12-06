@@ -1,0 +1,575 @@
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createHash } from 'node:crypto';
+import { describeActivity, isToolItem, itemActivity, safeText } from './activities.mjs';
+import { conversationId, isBackgroundPrompt } from './history-identity.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { createZstdDecompress } from 'node:zlib';
+import { executables } from './executables.mjs';
+
+const home = os.homedir();
+const codexRoot = process.env.FUSION_HISTORY_CODEX_DIR || path.join(home, '.codex');
+const geminiRoot = process.env.FUSION_HISTORY_GEMINI_DIR || path.join(home, '.gemini');
+const { codex: codexBinary, agy: agyBinary, doubao: doubaoBinary } = executables;
+const runCli = promisify(execFile);
+const rootSources = new Set(['vscode', 'cli', 'exec', 'appServer', 'mcp']);
+const sessionPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+function readOnly(file) {
+	return new DatabaseSync(file, { readOnly: true });
+}
+
+function timestamp(value) {
+	if (typeof value === 'number') value = value * 1000;
+	if (!value) return null;
+	const date = new Date(value);
+	return Number.isNaN(date.valueOf()) ? null : date.toISOString();
+}
+
+function workspaceFor(value) {
+	if (typeof value !== 'string') return null;
+	try {
+		const absolute = value.startsWith('file:') ? fileURLToPath(value) : value;
+		return path.isAbsolute(absolute) && fs.statSync(absolute).isDirectory() ? absolute : null;
+	} catch { return null; }
+}
+
+function rpc(binary, args, notify = () => {}) {
+	const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'ignore'] });
+	const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+	let id = 0;
+	let stopped = false;
+	let pending;
+	const finish = (error, result) => {
+		if (!pending) return;
+		const call = pending;
+		pending = undefined;
+		clearTimeout(call.timer);
+		if (error) call.reject(error);
+		else call.resolve(result);
+	};
+	const write = (value) => child.stdin.write(JSON.stringify(value) + '\n', (error) => {
+		if (error) finish(error);
+	});
+	child.stdin.on('error', (error) => finish(error));
+	child.on('error', (error) => { stopped = true; finish(error); });
+	child.on('exit', () => { stopped = true; finish(new Error('历史读取进程已退出。')); });
+	lines.on('line', (line) => {
+		let reply;
+		try { reply = JSON.parse(line); } catch { return; }
+		if (reply.method && reply.id !== undefined) {
+			write({ jsonrpc: '2.0', id: reply.id, error: { code: -32601, message: 'Read-only history client' } });
+		} else if (reply.method) {
+			notify(reply);
+		} else if (pending && reply.id === pending.id) {
+			finish(reply.error ? new Error('来源程序无法读取此对话。') : null, reply.result);
+		}
+	});
+	return {
+		call(method, params, timeout = 45_000) {
+			if (stopped) return Promise.reject(new Error('历史读取进程已退出。'));
+			return new Promise((resolve, reject) => {
+				const timer = setTimeout(() => {
+					stopped = true;
+					finish(new Error('读取历史超时。'));
+					child.kill();
+				}, timeout);
+				pending = { id: ++id, timer, resolve, reject };
+				write({ jsonrpc: '2.0', id, method, params });
+			});
+		},
+		notify(method) { write({ jsonrpc: '2.0', method }); },
+		close() { child.kill(); },
+	};
+}
+
+function userContent(content) {
+	const texts = [];
+	let attachments = 0;
+	for (const block of content ?? []) {
+		if (['text', 'input_text'].includes(block.type) && typeof block.text === 'string') {
+			const value = block.text;
+			if (/^\s*(?:# AGENTS\.md instructions\b|<(?:environment_context|user_instructions|subagent_notification|permissions instructions|app_context|turn_aborted)\b)/i.test(value)) {
+				const after = value.split('</environment_context>').at(-1)?.trim();
+				if (after && after !== value.trim() && value.includes('</environment_context>')) texts.push(after);
+			} else texts.push(value);
+		} else if (['image', 'localImage', 'input_image', 'audio', 'input_audio'].includes(block.type)) {
+			attachments += 1;
+		}
+	}
+	return { text: texts.join('\n').trim(), attachments };
+}
+
+function append(items, role, text, at = null, attachments = 0) {
+	if (typeof text !== 'string' || (!text.trim() && !attachments)) return null;
+	const row = { role, text, at, attachments };
+	items.push(row);
+	return row;
+}
+
+function collectActivity(trace, item, at) {
+	const payload = item.type === 'Extension' && item.data ? { ...item, ...item.data } : item;
+	const rawKind = payload.kind || payload.type;
+	const type = rawKind === 'Extension' && payload.query ? 'web_search' : String(rawKind).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+	if (!isToolItem({ type }) || typeof item.id !== 'string') return;
+	const parsedReads = Array.isArray(item.parsed_cmd) ? item.parsed_cmd.filter((entry) => entry.type === 'read').map((entry) => entry.path) : [];
+	const changes = payload.changes;
+	const files = Array.isArray(changes) ? changes.map((change) => change.path) : Object.keys(changes ?? {});
+	const details = describeActivity({
+		name: payload.name || payload.tool, server: payload.server, type,
+		args: payload.arguments ?? (payload.query ? { query: payload.query } : null), command: payload.command,
+		files: [...files, ...parsedReads], action: payload.action,
+	});
+	if (parsedReads.length && !details.categories.includes('file_read')) details.categories.push('file_read');
+	const status = ['failed', 'declined', 'error'].includes(String(payload.status).toLowerCase()) ? 'failed' : 'completed';
+	trace.activities.set(item.id, { ...details, id: item.id, at, updatedAt: at, status });
+	if (payload.pluginId) trace.plugins.add(safeText(payload.pluginId, 140));
+	if (/fusion_(?:dispatch|dispatch_parallel|review|status)$/.test(payload.tool ?? '') && payload.result) {
+		const proof = JSON.stringify(payload.result).slice(0, 24_000);
+		for (const match of proof.matchAll(/\b(?:dlg|review)_[a-z0-9]+_[a-f0-9]{6}\b/g)) {
+			const id = match[0];
+			trace.workIds.add(id);
+			if (/fusion_dispatch(?:_parallel)?$/.test(payload.tool) && id.startsWith('dlg_')) trace.originWorkIds.add(id);
+			if (payload.tool.endsWith('fusion_review') && payload.arguments?.action === 'start' && id.startsWith('review_')) trace.originWorkIds.add(id);
+		}
+	}
+}
+
+const newTrace = () => ({ activities: new Map(), plugins: new Set(), workIds: new Set(), originWorkIds: new Set() });
+
+function finishTrace(turn, trace) {
+	const anchor = turn.findLast((item) => item.role === 'assistant') || turn[0];
+	if (anchor && (trace.activities.size || trace.workIds.size)) {
+		anchor.trace = {
+			activities: [...trace.activities.values()].slice(-30), count: trace.activities.size,
+			plugins: [...trace.plugins].slice(0, 25), workIds: [...trace.workIds].slice(-16),
+			originWorkIds: [...trace.originWorkIds],
+		};
+	}
+}
+
+function fromCodexTurns(turns) {
+	const items = [];
+	for (const turn of turns ?? []) {
+		const messages = [];
+		const trace = newTrace();
+		for (const item of turn.items ?? []) {
+			if (item.type === 'userMessage') {
+				const { text, attachments } = userContent(item.content);
+				append(messages, 'user', text, timestamp(turn.startedAt), attachments);
+			} else if (item.type === 'agentMessage') {
+				append(messages, 'assistant', item.text, timestamp(item.phase === 'final_answer' ? turn.completedAt : null));
+			} else collectActivity(trace, item, timestamp(turn.completedAt));
+		}
+		finishTrace(messages, trace);
+		for (const message of messages) items.push(message);
+	}
+	return items;
+}
+
+async function* rolloutLines(file) {
+	const input = fs.createReadStream(file);
+	const stream = file.endsWith('.zst') ? input.pipe(createZstdDecompress()) : input;
+	if (stream !== input) input.on('error', (error) => stream.destroy(error));
+	const lines = createInterface({ input: stream, crlfDelay: Infinity });
+	try {
+		yield* lines;
+	} finally {
+		lines.close();
+		stream.destroy();
+		input.destroy();
+	}
+}
+
+async function fromCodexRollout(file) {
+	const turns = [];
+	let turn = [];
+	let trace = newTrace();
+	const finish = () => {
+		finishTrace(turn, trace);
+		if (turn.length) turns.push(turn);
+		turn = [];
+		trace = newTrace();
+	};
+	for await (const line of rolloutLines(file)) {
+		if (!line.includes('"type":"response_item"') && !line.includes('"type":"event_msg"')
+			&& !line.includes('"type": "response_item"') && !line.includes('"type": "event_msg"')) continue;
+		let record;
+		try { record = JSON.parse(line); } catch { continue; }
+		const item = record.payload;
+		if (record.type === 'event_msg') {
+			if (item?.type === 'task_started') {
+				finish();
+			} else if (item?.type === 'thread_rolled_back' && Number.isSafeInteger(item.num_turns) && item.num_turns > 0) {
+				finish();
+				turns.splice(Math.max(0, turns.length - item.num_turns));
+			} else if (item?.type === 'item_completed' && item.item) collectActivity(trace, item.item, timestamp(record.timestamp));
+		} else if (item?.type === 'message' && item.role === 'user') {
+			const { text, attachments } = userContent(item.content);
+			append(turn, 'user', text, timestamp(record.timestamp), attachments);
+		} else if (item?.type === 'message' && item.role === 'assistant') {
+			append(turn, 'assistant', (item.content ?? []).filter((block) => block.type === 'output_text').map((block) => block.text).join('\n'), timestamp(record.timestamp));
+		} else if (isToolItem(item) && typeof (item.call_id || item.id) === 'string') {
+			const id = item.call_id || item.id;
+			if (!trace.activities.has(id) && item.type !== 'function_call' && item.type !== 'custom_tool_call') {
+				trace.activities.set(id, { ...itemActivity(item), id, at: timestamp(record.timestamp), status: 'completed' });
+			}
+		}
+	}
+	finish();
+	return turns.flat();
+}
+
+async function rolloutHeader(file) {
+	for await (const line of rolloutLines(file)) {
+		const header = JSON.parse(line);
+		return header.type === 'session_meta' ? header.payload : null;
+	}
+	return null;
+}
+
+function codexFiles() {
+	const byId = new Map();
+	const byPath = new Map();
+	for (const folder of ['sessions', 'archived_sessions']) {
+		const dir = path.join(codexRoot, folder);
+		if (!fs.existsSync(dir)) continue;
+		for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+			const matched = /^rollout-.+-([a-f0-9-]{36})\.jsonl(?:\.zst)?$/i.exec(entry.name);
+			if (!entry.isFile() || !matched) continue;
+			const file = path.join(entry.parentPath, entry.name);
+			if (!byId.has(matched[1]) || !file.endsWith('.zst')) byId.set(matched[1], file);
+			const original = file.replace(/\.zst$/, '');
+			if (!byPath.has(original) || !file.endsWith('.zst')) byPath.set(original, file);
+		}
+	}
+	return { byId, byPath };
+}
+
+async function openCodexReader() {
+	if (process.env.FUSION_HISTORY_CODEX_DIR) return null;
+	const reader = rpc(codexBinary, ['app-server']);
+	try {
+		await reader.call('initialize', { clientInfo: { name: 'fusion_history', version: '1.0.0' } }, 12_000);
+		reader.notify('initialized');
+		return reader;
+	} catch {
+		reader.close();
+		return null;
+	}
+}
+
+async function codexCandidates({ live, target }) {
+	if (!fs.existsSync(codexRoot)) return { candidates: [], reader: null };
+	const database = fs.readdirSync(codexRoot).filter((name) => /^state_\d+\.sqlite$/.test(name))
+		.sort((a, b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]))[0];
+	const { byId: files, byPath } = codexFiles();
+	const indexedPaths = new Set();
+	const candidates = new Map();
+	const indexed = new Set();
+	if (database) {
+		const db = readOnly(path.join(codexRoot, database));
+		try {
+			for (const row of db.prepare('SELECT id, source, cwd, title, created_at, updated_at, archived, rollout_path FROM threads ORDER BY updated_at DESC').iterate()) {
+				indexed.add(row.id);
+				indexedPaths.add(row.rollout_path?.replace(/\.zst$/, ''));
+				if (rootSources.has(row.source) && sessionPattern.test(row.id)) {
+					if (target && conversationId('codex', row.id) !== target) continue;
+					candidates.set(row.id, {
+						sourceKind: row.source,
+						id: row.id, file: byPath.get(row.rollout_path?.replace(/\.zst$/, '')) || files.get(row.id), title: row.title, cwd: row.cwd,
+						createdAt: row.created_at, updatedAt: row.updated_at, archived: !!row.archived,
+					});
+				}
+			}
+		} finally { db.close(); }
+	}
+	const titles = new Map();
+	const names = path.join(codexRoot, 'session_index.jsonl');
+	if (fs.existsSync(names)) {
+		for await (const line of rolloutLines(names)) {
+			try {
+				const item = JSON.parse(line);
+				titles.set(item.id, item);
+			} catch {}
+		}
+	}
+	for (const [id, file] of files) {
+		if (indexed.has(id) || indexedPaths.has(file.replace(/\.zst$/, ''))) continue;
+		if (target && conversationId('codex', id) !== target) continue;
+		try {
+			const meta = await rolloutHeader(file);
+			if (meta?.id !== id || !rootSources.has(meta.source)) continue;
+			const info = titles.get(id);
+			candidates.set(id, {
+				id, file, sourceKind: meta.source, cwd: meta.cwd, title: info?.thread_name, createdAt: meta.timestamp, updatedAt: info?.updated_at,
+				archived: file.startsWith(path.join(codexRoot, 'archived_sessions') + path.sep),
+			});
+		} catch {}
+	}
+	for (const record of candidates.values()) {
+		const indexedTitle = titles.get(record.id)?.thread_name;
+		if (indexedTitle?.trim()) record.title = indexedTitle;
+	}
+	// Codex's filtered list only exposes a subset of compressed history on this installation.
+	// The local index fills those gaps; the App Server reconstructs visible turns when available.
+	let reader = null;
+	if (!live && (reader = await openCodexReader())) {
+		try {
+			for (const archived of [false, true]) {
+				let cursor;
+				do {
+					const page = await reader.call('thread/list', { archived, limit: 100, cursor, sourceKinds: [...rootSources].filter((source) => source !== 'mcp') });
+					for (const t of page.data ?? []) {
+						if (!sessionPattern.test(t.id)) continue;
+						candidates.set(t.id, {
+							id: t.id, sourceKind: candidates.get(t.id)?.sourceKind, file: byPath.get(t.path?.replace(/\.zst$/, '')) || candidates.get(t.id)?.file || files.get(t.id), title: t.name || candidates.get(t.id)?.title || t.preview, cwd: t.cwd,
+							createdAt: t.createdAt, updatedAt: t.updatedAt, archived,
+						});
+					}
+					cursor = page.nextCursor;
+				} while (cursor);
+			}
+		} catch {
+			reader.close();
+			reader = null;
+		}
+	}
+	return { candidates: [...candidates.values()], reader };
+}
+
+async function readCodex(record, getReader) {
+	const linksOlderHistory = record.file && (await rolloutHeader(record.file))?.history_base;
+	if (linksOlderHistory) {
+		const reader = await getReader();
+		if (!reader) throw new Error('原会话的关联历史不可用。');
+		const messages = [];
+		const seen = new Set();
+		let cursor;
+		do {
+			const page = await reader.call('thread/turns/list', {
+				threadId: record.id, sortDirection: 'asc', itemsView: 'full', limit: 4, cursor,
+			});
+			for (const message of fromCodexTurns(page.data)) messages.push(message);
+			cursor = page.nextCursor;
+			if (cursor && seen.has(cursor)) throw new Error('历史分页未前进。');
+			seen.add(cursor);
+		} while (cursor);
+		return messages;
+	}
+	if (record.file) return fromCodexRollout(record.file);
+	const reader = await getReader();
+	if (!reader) throw new Error('原会话文件不可用。');
+	return fromCodexTurns((await reader.call('thread/read', { threadId: record.id, includeTurns: true })).thread?.turns);
+}
+
+function agyDiskIndex(folder) {
+	const dir = path.join(geminiRoot, folder);
+	const dbFile = path.join(dir, 'conversation_summaries.db');
+	const records = new Map();
+	if (fs.existsSync(dbFile)) {
+		const db = readOnly(dbFile);
+		try {
+			const rows = db.prepare('SELECT conversation_id, title, workspace_uris, last_modified_time, nesting_depth FROM conversation_summaries').all();
+			for (const row of rows) {
+				if (!sessionPattern.test(row.conversation_id)) continue;
+				let cwd = null;
+				try { cwd = JSON.parse(row.workspace_uris)?.map(workspaceFor).find(Boolean) ?? null; } catch {}
+				records.set(row.conversation_id, { id: row.conversation_id, title: row.title, cwd, updatedAt: row.last_modified_time, child: row.nesting_depth > 0 });
+			}
+		} finally { db.close(); }
+	}
+	const conversations = path.join(dir, 'conversations');
+	const files = fs.existsSync(conversations) ? fs.readdirSync(conversations)
+		.filter((name) => name.endsWith('.db') && sessionPattern.test(path.parse(name).name))
+		.map((name) => path.parse(name).name) : [];
+	return { records, files };
+}
+
+async function importAgy(folder, publish, known, hidden, live) {
+	const disk = agyDiskIndex(folder);
+	if (!fs.existsSync(path.join(geminiRoot, folder)) || !fs.existsSync(agyBinary)) return;
+	const source = folder === 'antigravity' ? 'antigravity-desktop' : 'antigravity-cli';
+	const versioned = (record) => ({ ...record,
+		signature: createHash('sha256').update(JSON.stringify([record.title, record.cwd, record.updatedAt])).digest('hex'),
+		updated: Date.parse(timestamp(record.updatedAt) || '') || 0,
+	});
+	const pending = (record) => {
+		const id = conversationId(source, record.id);
+		const previous = known[id];
+		return !hidden.has(id) && previous?.signature !== versioned(record).signature
+			&& (!live || !previous || previous.signature || Date.parse(previous.updatedAt || '') < versioned(record).updated);
+	};
+	if (live && !disk.files.some((id) => !disk.records.get(id)?.child && pending(disk.records.get(id) || { id }))) return;
+	let replay = [];
+	let loadingId = null;
+	const reader = rpc(agyBinary, ['acp', '--disable-telemetry', '--app-data-dir', folder], (event) => {
+		if (event.method !== 'session/update' || event.params?.sessionId !== loadingId) return;
+		const update = event.params.update;
+		const node = update?.content;
+		const role = { user_message_chunk: 'user', agent_message_chunk: 'assistant' }[update?.sessionUpdate];
+		if (!role) return;
+		if (node?.type === 'text') append(replay, role, node.text);
+		else if (['image', 'audio', 'resource', 'resource_link'].includes(node?.type)) append(replay, role, '', null, 1);
+	});
+	try {
+		await reader.call('initialize', {
+			protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'fusion_history', version: '1.0.0' },
+		}, 15_000);
+		const candidates = new Map(disk.files
+			.filter((id) => !disk.records.get(id)?.child)
+			.map((id) => [id, disk.records.get(id) || { id }]));
+		let cursor;
+		while (!live) {
+			const page = await reader.call('session/list', cursor ? { cursor } : {});
+			for (const item of page.sessions ?? []) {
+				if (!sessionPattern.test(item.sessionId) || disk.records.get(item.sessionId)?.child) continue;
+				candidates.set(item.sessionId, {
+					id: item.sessionId, title: item.title || disk.records.get(item.sessionId)?.title,
+					cwd: item.cwd || disk.records.get(item.sessionId)?.cwd,
+					updatedAt: item.updatedAt || disk.records.get(item.sessionId)?.updatedAt,
+				});
+			}
+			cursor = page.nextCursor;
+			if (!cursor) break;
+		}
+		await publish({ type: 'discovered', count: candidates.size });
+		let reads = 0;
+		for (const record of candidates.values()) {
+			if (!pending(record)) {
+				await publish({ type: 'existing' });
+				continue;
+			}
+			if (live && reads++ >= 6) break;
+			const revision = versioned(record);
+			replay = [];
+			loadingId = record.id;
+			try {
+				await reader.call('session/load', { sessionId: record.id, cwd: workspaceFor(record.cwd) || process.cwd(), mcpServers: [] });
+				await deliver(source, revision, replay, publish);
+				await reader.call('session/close', { sessionId: record.id }).catch(() => {});
+			} catch { await publish({ type: 'skipped', source, id: record.id, signature: revision.signature, unavailable: true }); }
+		}
+	} finally { reader.close(); }
+}
+
+async function importDoubao(publish, known, hidden, live) {
+	if (!fs.existsSync(doubaoBinary)) return;
+	const args = ['--list', ...(live ? ['--limit', '50'] : ['--all']), '--json'];
+	const response = JSON.parse((await runCli(doubaoBinary, args, { timeout: 35_000, maxBuffer: 16 * 1024 * 1024 })).stdout);
+	const sessions = response.result?.sessions;
+	if (response.is_error || !Array.isArray(sessions)) throw new Error('豆包会话目录不可用。');
+	await publish({ type: 'discovered', count: sessions.length });
+	const candidates = [];
+	for (const row of sessions) {
+		if (typeof row.session_id !== 'string' || !/^[\w-]{1,128}$/.test(row.session_id)) continue;
+		const key = conversationId('doubao', row.session_id);
+		const signature = createHash('sha256').update(JSON.stringify([row.title, row.updated_at])).digest('hex');
+		if (hidden.has(key) || known[key]?.signature === signature || isBackgroundPrompt(row.title)) {
+			await publish({ type: 'existing' });
+			continue;
+		}
+		candidates.push({ id: row.session_id, title: row.title, updatedAt: row.updated_at,
+			updated: Date.parse(timestamp(row.updated_at) || '') || 0, signature });
+	}
+	const pending = live ? candidates.slice(0, 8) : candidates;
+	for (let i = 0; i < pending.length; i += 3) await Promise.all(pending.slice(i, i + 3).map(async (record) => {
+		try {
+			const turns = JSON.parse((await runCli(doubaoBinary, ['--export', record.id], { timeout: 25_000, maxBuffer: 24 * 1024 * 1024 })).stdout);
+			if (!Array.isArray(turns)) throw new Error('invalid history');
+			const messages = [];
+			for (const turn of turns) {
+				append(messages, 'user', turn.query);
+				append(messages, 'assistant', turn.response);
+			}
+			await deliver('doubao', record, messages, publish);
+		} catch { await publish({ type: 'skipped', source: 'doubao', id: record.id, signature: record.signature, unavailable: true }); }
+	}));
+}
+
+async function deliver(source, record, messages, publish) {
+	if (!messages.some((message) => message.role === 'user')) {
+		await publish({ type: 'skipped', source, id: record.id, signature: record.signature, unavailable: false });
+		return;
+	}
+	const fallbackTitle = messages.find((message) => message.role === 'user' && message.text.trim())?.text.trim().split(/\r?\n/)[0];
+	if (isBackgroundPrompt(fallbackTitle)) {
+		await publish({ type: 'background', source, id: record.id });
+		return;
+	}
+	await publish({
+		type: 'conversation', source, id: record.id, title: (record.title?.trim() || fallbackTitle || '未命名对话').slice(0, 160),
+		cwd: workspaceFor(record.cwd), archived: !!record.archived,
+		createdAt: timestamp(record.createdAt), updatedAt: timestamp(record.updatedAt),
+		signature: record.signature, sourceVersion: record.updated,
+		messages,
+	});
+}
+
+async function run(source, publish, options) {
+	const { live, target, known, background } = options;
+	const hidden = new Set(background);
+	if (source === 'all' || source === 'codex') {
+		try {
+			const { candidates, reader: initialReader } = await codexCandidates({ live, target });
+			let reader = initialReader;
+			let triedReader = !live;
+			const getReader = async () => {
+				if (!triedReader) {
+					triedReader = true;
+					reader = await openCodexReader();
+				}
+				return reader;
+			};
+			try {
+				await publish({ type: 'discovered', count: candidates.length });
+				const records = candidates.map((record) => {
+					const stat = record.file ? fs.statSync(record.file, { throwIfNoEntry: false }) : null;
+					const updated = Math.max(Date.parse(timestamp(record.updatedAt) ?? '') || 0, stat?.mtimeMs || 0);
+					const signature = createHash('sha256').update(JSON.stringify([record.title, record.archived, stat?.size, stat?.mtimeMs, record.updatedAt])).digest('hex');
+					return { ...record, file: stat ? record.file : null, signature, updated };
+				}).sort((a, b) => b.updated - a.updated);
+				let reads = 0;
+				for (const record of records) {
+					const id = conversationId('codex', record.id);
+					if (hidden.has(id) || isBackgroundPrompt(record.title)) {
+						if (!hidden.has(id)) await publish({ type: 'background', source: 'codex', id: record.id });
+						continue;
+					}
+					if (live && !target && (record.sourceKind === 'exec' || !record.file)) continue;
+					const previous = known[id];
+					if (record.signature === previous?.signature || (live && !target && previous && !previous.signature
+						&& record.updated < Date.now() - 48 * 60 * 60_000 && record.updated <= Date.parse(previous.updatedAt || '') + 60_000)) {
+						await publish({ type: 'existing' });
+						continue;
+					}
+					if (live && !target && reads >= 6) continue;
+					reads++;
+					try { await deliver('codex', record, await readCodex(record, getReader), publish); }
+					catch { await publish({ type: 'skipped', source: 'codex', id: record.id, signature: record.signature, unavailable: true }); }
+				}
+			} finally { reader?.close(); }
+		} catch { await publish({ type: 'source-error', source: 'codex' }); }
+	}
+	if (source === 'all' || source === 'antigravity') {
+		for (const folder of ['antigravity', 'antigravity-cli']) {
+			try { await importAgy(folder, publish, known, hidden, live); }
+			catch { await publish({ type: 'source-error', source: folder === 'antigravity' ? 'antigravity-desktop' : folder }); }
+		}
+	}
+	if (source === 'all' || source === 'doubao') {
+		try { await importDoubao(publish, known, hidden, live); }
+		catch { await publish({ type: 'source-error', source: 'doubao' }); }
+	}
+}
+
+if (process.send) process.once('message', async (options) => {
+	const publish = (message) => new Promise((resolve, reject) => process.send(message, (error) => error ? reject(error) : resolve()));
+	await run(process.argv[2], publish, options);
+	process.disconnect();
+});
