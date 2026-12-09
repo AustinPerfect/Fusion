@@ -9,6 +9,23 @@ Fusion 是本机多模型协作工作台。它把 Codex、Antigravity 和豆包 
 
 [模型分工规则](AGENTS.md#模型自动分工) · [贡献指南](CONTRIBUTING.md) · [安全问题报告](SECURITY.md) · [GPL-3.0 许可](LICENSE)
 
+## macOS 安装包
+
+打开 DMG，把 `Fusion.app` 拖到「应用程序」，再启动 Fusion。应用内置 Node.js、前端和 Hub，启动时会复用同端口已运行的 Fusion 服务，或启动内置服务。默认工作区是「文稿」，数据写入 `~/.fusion-hub/`。关闭窗口后，已启动的 Hub 会留在本机处理后台任务。
+
+各模型仍通过本机已安装并登录的 CLI 工作。要用 Codex 的自动分工入口，按本文后面的配置步骤操作。由安装包启动的 Hub 把模型目录写在 `~/.fusion-hub/fusion-models.json`。
+
+### 构建安装包
+
+在 macOS 14 或更新版本上准备 Xcode 命令行工具与 Node.js 22.15 或更新版本。在源码根目录运行以下两条命令。
+
+~~~sh
+npm --prefix xpressclaw/frontend ci
+./macos/build-dmg.sh
+~~~
+
+脚本按当前 Mac 架构构建，在 `build/releases/` 生成 DMG。也可以把输出目录作为第一个参数传入。构建使用本地临时签名；对外发布应使用 Developer ID 签名和 Apple 公证。
+
 ## 从源码安装和启动
 
 以下步骤以 macOS 的「终端」为例。准备 Git 和 Node.js 22.15 或更高版本，npm 随 Node.js 一起安装。先确认当前终端能找到它们。[Node.js 下载](https://nodejs.org/en/download)

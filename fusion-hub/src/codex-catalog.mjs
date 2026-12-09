@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const FUSION_MODELS_PATH = path.resolve(__dirname, '../fusion-models.json');
+export const FUSION_MODELS_PATH = path.resolve(process.env.FUSION_MODELS_PATH || path.join(__dirname, '../fusion-models.json'));
 export const FUSION_VIRTUAL_SLUG = 'fusion-omni';
 export const FUSION_UPSTREAM_MODEL = 'gpt-6.2-sol';
 

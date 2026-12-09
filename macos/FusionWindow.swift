@@ -145,14 +145,53 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 @main
 struct FusionDesktop {
     @MainActor static func main() {
-        guard let argument = CommandLine.arguments.dropFirst().first,
-              let url = URL(string: argument), url.scheme == "http", url.host == "127.0.0.1", url.port != nil else {
-            return
-        }
         let app = NSApplication.shared
-        let delegate = FusionWindow(startURL: url)
         app.setActivationPolicy(.regular)
-        app.delegate = delegate
-        withExtendedLifetime(delegate) { app.run() }
+
+        do {
+            let delegate = FusionWindow(startURL: try startURL())
+            app.delegate = delegate
+            withExtendedLifetime(delegate) { app.run() }
+        } catch {
+            app.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "Fusion 无法启动"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "退出")
+            alert.runModal()
+        }
+    }
+
+    private static func startURL() throws -> URL {
+        if let argument = CommandLine.arguments.dropFirst().first, let url = loopbackURL(argument) {
+            return url
+        }
+        guard let launcher = Bundle.main.url(forResource: "start-hub", withExtension: "sh") else {
+            throw startupError("请从 Fusion 应用或项目的启动脚本打开。")
+        }
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = launcher
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let message = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        process.waitUntilExit()
+        guard process.terminationStatus == 0, let url = loopbackURL(message) else {
+            throw startupError(message.isEmpty ? "Fusion Hub 无法启动。" : message)
+        }
+        return url
+    }
+
+    private static func loopbackURL(_ value: String) -> URL? {
+        guard let url = URL(string: value), url.scheme == "http", url.host == "127.0.0.1", url.port != nil,
+              url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
+    private static func startupError(_ message: String) -> NSError {
+        NSError(domain: "Fusion", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }
