@@ -25,7 +25,7 @@
 		canonicalId?: string; sources?: string[]; grouped?: boolean; relatedRuns?: Run[];
 		projectId?: string | null; projectName?: string | null;
 		liveCodex?: { id: string; model: string; activities: FusionActivity[]; generating: boolean }[];
-		imported: { label: string; source: string; syncedAt?: string } | null;
+		imported: { label: string; source: string; syncedAt?: string; historyStatus?: 'index-only' | 'partial' } | null;
 		models: { id: string; name: string; model: string; effort?: string | null; available: boolean; hasSession: boolean }[];
 		messages: ConversationMessage[]; hasEarlier: boolean; turns: Turn[]; reviews: ChatReview[]; linkedRuns: Run[];
 	};
@@ -336,6 +336,8 @@
 			{/if}
 			{#if chat?.imported?.source === 'codex'}
 				<a class="text-xs text-primary hover:underline" href={'/workbench?conversation=' + encodeURIComponent(conversationId)}>在原生对话继续</a>
+				{#if chat.imported.historyStatus === 'index-only'}<p>已收录，暂无可读消息</p>
+				{:else if chat.imported.historyStatus === 'partial'}<p>已同步当前能读取的消息</p>{/if}
 			{/if}
 			{#if chat?.sources?.length}
 				<a class="text-xs text-primary hover:underline" href={'/settings?group=' + encodeURIComponent(conversationId) + '#fusion-conversations'}>已合并 {chat.sources.length} 份记录</a>

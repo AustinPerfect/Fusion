@@ -29,6 +29,7 @@
 		codex: 'Codex', 'claude-code': 'Claude Code', 'antigravity-desktop': 'Antigravity', 'antigravity-cli': 'Antigravity CLI', doubao: '豆包 CLI',
 	};
 	let sessions = $state<Session[]>([]);
+	let sessionLimit = $state(28), moreSessions = $state(false);
 	let query = $state('');
 	let loading = $state(true);
 	let connected = $state(false);
@@ -55,11 +56,14 @@
 	async function refresh() {
 		const id = ++generation;
 		try {
-			const response = await fetch('/api/fusion/chats?q=' + encodeURIComponent(query.trim()), { cache: 'no-store' });
+			const limit = sessionLimit;
+			const params = new URLSearchParams({ q: query.trim(), limit: String(limit + 1) });
+			const response = await fetch('/api/fusion/chats?' + params, { cache: 'no-store' });
 			const data = await response.json();
 			if (!response.ok || !Array.isArray(data)) throw new Error('无法读取会话。');
 			if (id !== generation) return;
-			sessions = data;
+			sessions = data.slice(0, limit);
+			moreSessions = data.length > limit;
 			connected = true;
 		} catch {
 			if (id === generation) connected = false;
@@ -89,6 +93,7 @@
 
 	function search() {
 		clearTimeout(searchDelay);
+		sessionLimit = 28;
 		loading = true;
 		generation++;
 		searchDelay = setTimeout(() => void refresh(), 140);
@@ -183,6 +188,13 @@
 						</a>
 						{/each}
 					{/each}
+					{#if moreSessions && sessionLimit < 1000}
+						<button type="button" class="fusion-session" disabled={loading} onclick={() => {
+							sessionLimit = Math.min(1000, sessionLimit + 40);
+							loading = true;
+							void refresh();
+						}}>加载更早对话</button>
+					{/if}
 				</nav>
 			</div>
 			<div class="fusion-sidebar-footer">

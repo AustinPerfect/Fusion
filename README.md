@@ -132,7 +132,7 @@ FUSION_MODEL_CATALOG=off FUSION_CODEX_SYNC=off FUSION_PROVIDER_SYNC=off ./start-
 
 ## 自动同步对话
 
-Fusion 扫描 Codex、Claude Code、Antigravity 和豆包 CLI 可读取的本机历史，按原始会话 ID 增量导入。「对话历史」显示来源与后台进度。仍在补录的历史会分批处理。子代理活动留在原会话，云端独有或本机记录已不可读取的会话需要原客户端提供可读记录。
+Fusion 扫描 Codex、Claude Code、Antigravity 和豆包 CLI 可读取的本机历史，按原始会话 ID 增量导入。「对话历史」显示来源与后台进度。仍在补录的历史会分批处理。Codex 的分支历史按原生日志引用拼接；只有会话索引可读时，保留原会话入口并标记消息状态。子代理活动留在原会话，云端独有的会话需要原客户端提供可读记录。
 
 ## 插件互通
 

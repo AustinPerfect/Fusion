@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { describeActivity, isToolItem, itemActivity, safeText } from './activities.mjs';
 import { conversationId, isBackgroundPrompt } from './history-identity.mjs';
+import { codexLineageLines } from './codex-history-lineage.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -192,23 +193,29 @@ async function* rolloutLines(file) {
 	}
 }
 
-async function fromCodexRollout(file) {
+async function fromCodexRollout(lines, logicalId = null) {
 	const turns = [];
 	let turn = [];
 	let trace = newTrace();
+	let inherited = false;
 	const finish = () => {
+		if (inherited) trace.originWorkIds.clear();
 		finishTrace(turn, trace);
 		if (turn.length) turns.push(turn);
 		turn = [];
 		trace = newTrace();
 	};
-	for await (const line of rolloutLines(file)) {
+	for await (const line of lines) {
 		if (!line.includes('"type":"response_item"') && !line.includes('"type":"event_msg"')
-			&& !line.includes('"type": "response_item"') && !line.includes('"type": "event_msg"')) continue;
+			&& !line.includes('"type": "response_item"') && !line.includes('"type": "event_msg"')
+			&& !(logicalId && line.includes('"session_meta"'))) continue;
 		let record;
 		try { record = JSON.parse(line); } catch { continue; }
 		const item = record.payload;
-		if (record.type === 'event_msg') {
+		if (record.type === 'session_meta') {
+			finish();
+			inherited = logicalId !== (item?.session_id || item?.id);
+		} else if (record.type === 'event_msg') {
 			if (item?.type === 'task_started') {
 				finish();
 			} else if (item?.type === 'thread_rolled_back' && Number.isSafeInteger(item.num_turns) && item.num_turns > 0) {
@@ -287,7 +294,7 @@ async function codexCandidates({ live, target }) {
 				if (rootSources.has(row.source) && sessionPattern.test(row.id)) {
 					if (target && conversationId('codex', row.id) !== target) continue;
 					candidates.set(row.id, {
-						sourceKind: row.source,
+						sourceKind: row.source, catalogued: true,
 						id: row.id, file: byPath.get(row.rollout_path?.replace(/\.zst$/, '')) || files.get(row.id), title: row.title, cwd: row.cwd,
 						createdAt: row.created_at, updatedAt: row.updated_at, archived: !!row.archived,
 					});
@@ -334,7 +341,7 @@ async function codexCandidates({ live, target }) {
 					for (const t of page.data ?? []) {
 						if (!sessionPattern.test(t.id)) continue;
 						candidates.set(t.id, {
-							id: t.id, sourceKind: candidates.get(t.id)?.sourceKind, file: byPath.get(t.path?.replace(/\.zst$/, '')) || candidates.get(t.id)?.file || files.get(t.id), title: t.name || candidates.get(t.id)?.title || t.preview, cwd: t.cwd,
+							id: t.id, catalogued: true, sourceKind: candidates.get(t.id)?.sourceKind, file: byPath.get(t.path?.replace(/\.zst$/, '')) || candidates.get(t.id)?.file || files.get(t.id), title: t.name || candidates.get(t.id)?.title || t.preview, cwd: t.cwd,
 							createdAt: t.createdAt, updatedAt: t.updatedAt, archived,
 						});
 					}
@@ -346,32 +353,45 @@ async function codexCandidates({ live, target }) {
 			reader = null;
 		}
 	}
-	return { candidates: [...candidates.values()], reader };
+	return { candidates: [...candidates.values()], reader, files };
 }
 
-async function readCodex(record, getReader) {
-	const linksOlderHistory = record.file && (await rolloutHeader(record.file))?.history_base;
-	if (linksOlderHistory) {
+async function readCodex(record, getReader, files) {
+	if (!record.file) {
 		const reader = await getReader();
-		if (!reader) throw new Error('原会话的关联历史不可用。');
+		if (!reader) throw new Error('原会话文件不可用。');
+		return fromCodexTurns((await reader.call('thread/read', {
+			threadId: record.id, includeTurns: true,
+		}, 10_000)).thread?.turns);
+	}
+	const header = await rolloutHeader(record.file);
+	if (!header?.history_base) return fromCodexRollout(rolloutLines(record.file));
+	const lineage = await codexLineageLines(record.file, (id) => files.get(id));
+	const local = await fromCodexRollout(lineage.lines, header.session_id || record.id);
+	if (lineage.complete) return local;
+
+	// Prefer a complete native view if it has more than the locally recoverable suffix.
+	try {
+		const reader = await getReader();
 		const messages = [];
 		const seen = new Set();
 		let cursor;
-		do {
+		if (reader) do {
 			const page = await reader.call('thread/turns/list', {
-				threadId: record.id, sortDirection: 'asc', itemsView: 'full', limit: 4, cursor,
-			});
+				threadId: record.id, sortDirection: 'asc', itemsView: 'full', limit: 10, cursor,
+			}, 10_000);
 			for (const message of fromCodexTurns(page.data)) messages.push(message);
 			cursor = page.nextCursor;
 			if (cursor && seen.has(cursor)) throw new Error('历史分页未前进。');
 			seen.add(cursor);
 		} while (cursor);
-		return messages;
-	}
-	if (record.file) return fromCodexRollout(record.file);
-	const reader = await getReader();
-	if (!reader) throw new Error('原会话文件不可用。');
-	return fromCodexTurns((await reader.call('thread/read', { threadId: record.id, includeTurns: true })).thread?.turns);
+		if (messages.length > local.length && messages.some((message) => message.role === 'user')) {
+			for (const message of messages) if (message.trace) message.trace.originWorkIds = [];
+			return messages;
+		}
+	} catch {}
+	record.historyStatus = 'partial';
+	return local;
 }
 
 function agyDiskIndex(folder) {
@@ -513,8 +533,12 @@ async function importDoubao(publish, known, hidden, live, fullScan) {
 
 async function deliver(source, record, messages, publish) {
 	if (!messages.some((message) => message.role === 'user')) {
-		await publish({ type: 'skipped', source, id: record.id, signature: record.signature, unavailable: false });
-		return;
+		if (source === 'codex' && record.catalogued && record.sourceKind !== 'exec') {
+			record.historyStatus = 'index-only';
+		} else {
+			await publish({ type: 'skipped', source, id: record.id, signature: record.signature, unavailable: false });
+			return;
+		}
 	}
 	const fallbackTitle = messages.find((message) => message.role === 'user' && message.text.trim())?.text.trim().split(/\r?\n/)[0];
 	if (isBackgroundPrompt(fallbackTitle)) {
@@ -525,7 +549,7 @@ async function deliver(source, record, messages, publish) {
 		type: 'conversation', source, id: record.id, title: (record.title?.trim() || fallbackTitle || '未命名对话').slice(0, 160),
 		cwd: workspaceFor(record.cwd), archived: !!record.archived,
 		createdAt: timestamp(record.createdAt), updatedAt: timestamp(record.updatedAt),
-		signature: record.signature, sourceVersion: record.updated,
+		signature: record.signature, sourceVersion: record.updated, historyStatus: record.historyStatus,
 		messages,
 	});
 }
@@ -535,7 +559,7 @@ async function run(source, publish, options) {
 	const hidden = new Set(background);
 	if (source === 'all' || source === 'codex') {
 		try {
-			const { candidates, reader: initialReader } = await codexCandidates({ live, target });
+			const { candidates, reader: initialReader, files } = await codexCandidates({ live, target });
 			let reader = initialReader;
 			let triedReader = !live;
 			const getReader = async () => {
@@ -562,15 +586,20 @@ async function run(source, publish, options) {
 					}
 					if (live && !target && record.sourceKind === 'exec' && !record.file) continue;
 					const previous = known[id];
-					if (record.signature === previous?.signature || (live && !target && previous && !previous.signature
+					const unchanged = record.signature === previous?.signature;
+					const recentlyChecked = !previous?.historyStatus || Date.parse(previous.checkedAt || '') > Date.now() - 15 * 60_000;
+					if ((unchanged && live && !target && recentlyChecked) || (unchanged && !previous?.historyStatus) || (live && !target && previous && !previous.signature
 						&& record.updated < Date.now() - 48 * 60 * 60_000 && record.updated <= Date.parse(previous.updatedAt || '') + 60_000)) {
 						await publish({ type: 'existing' });
 						continue;
 					}
 					if (live && !target && reads >= 6) { deferred++; continue; }
 					reads++;
-					try { await deliver('codex', record, await readCodex(record, getReader), publish); }
-					catch { await publish({ type: 'skipped', source: 'codex', id: record.id, signature: record.signature, unavailable: true }); }
+					try { await deliver('codex', record, await readCodex(record, getReader, files), publish); }
+					catch {
+						if (record.catalogued && record.sourceKind !== 'exec') await deliver('codex', record, [], publish);
+						else await publish({ type: 'skipped', source: 'codex', id: record.id, signature: record.signature, unavailable: true });
+					}
 				}
 				if (deferred) await publish({ type: 'deferred', count: deferred });
 			} finally { reader?.close(); }

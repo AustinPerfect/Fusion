@@ -236,13 +236,13 @@ export function chatSnapshot(id, beforeId = Infinity, beforeSource = id) {
 	const relatedRuns = store.state.delegations.filter((run) => members.has(workConversation(run, config)));
 	const relevantReviews = new Set([...reviews.slice(0, 12), ...reviews.filter((review) => referencedReviews.has(review.id) || work.has(review.id))]);
 	const turns = [...members].flatMap((member) => store.state.chatRooms[member]?.turns ?? []);
-	const { source, label, archived, syncedAt } = conversation.imported ?? {};
+	const { source, label, archived, syncedAt, historyStatus } = conversation.imported ?? {};
 	const project = projectFor(conversation);
 	return {
 		id, title: visibleTitle(conversation), trashAt: conversation.trashAt ?? null, protected: protectedConversation(conversation),
 		projectId: project?.id ?? null, projectName: project?.name ?? null,
 		canonicalId: canonicalConversation(id, config), sources, grouped: config.enabled,
-		imported: source ? { source, label, archived, syncedAt } : null, workspace: room.workspace, lead: room.lead, notes: room.notes,
+		imported: source ? { source, label, archived, syncedAt, historyStatus } : null, workspace: room.workspace, lead: room.lead, notes: room.notes,
 		models: leaders.map((leader) => {
 			const cli = WORKER_DEFINITIONS.find((item) => item.id === leader.id)?.cli;
 			return { ...leader, ...workerSelection(leader.id, room.modelSettings), hasSession: Boolean(room.sessions[leader.id]), available: Boolean(cli && fs.existsSync(cli)) };

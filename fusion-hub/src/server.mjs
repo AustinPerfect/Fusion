@@ -552,7 +552,11 @@ const server = http.createServer(async (req, res) => {
 			}
 		}
 		if (pathname === '/api/fusion/chats') {
-			if (method === 'GET') return sendJson(res, 200, listChats(url.searchParams.get('q') || '', url.searchParams.get('view') === 'trash'));
+			if (method === 'GET') {
+				const requested = Number.parseInt(url.searchParams.get('limit') || '', 10);
+				const limit = Number.isSafeInteger(requested) ? Math.max(1, Math.min(requested, 1001)) : undefined;
+				return sendJson(res, 200, listChats(url.searchParams.get('q') || '', url.searchParams.get('view') === 'trash', undefined, limit));
+			}
 			if (method === 'POST') return sendJson(res, 201, createChat(await readJsonBody(req)));
 			return sendJson(res, 405, { error: '此对话接口不支持该请求方法。' });
 		}

@@ -3,7 +3,7 @@
 	import { page } from '$app/stores';
 	import { Archive, RefreshCw } from '@lucide/svelte';
 
-	type Entry = { id: string; title: string; updatedAt: string; label: string; archived: boolean; messageCount: number };
+	type Entry = { id: string; title: string; updatedAt: string; label: string; archived: boolean; messageCount: number; historyStatus?: 'index-only' | 'partial' };
 	type ImportJob = {
 		status: 'running' | 'completed' | 'failed'; discovered: number; imported: number; existing: number;
 		empty: number; unavailable: number; sourceErrors: string[]; updated?: number; deferred?: number;
@@ -201,6 +201,7 @@
 						<span class="block truncate text-sm font-medium">{entry.title}</span>
 						<span class="mt-1 block text-xs text-muted-foreground">
 							{entry.label} · {entry.messageCount} 条消息 · {formatDate.format(new Date(entry.updatedAt))}
+							{#if entry.historyStatus === 'index-only'} · 已收录，暂无可读消息{:else if entry.historyStatus === 'partial'} · 本机部分历史可读{/if}
 							{#if entry.archived} · 原对话已归档{/if}
 						</span>
 					</a>

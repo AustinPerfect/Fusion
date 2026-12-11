@@ -20,6 +20,7 @@ let mirrorJob = null;
 const providerJobs = new Map();
 const mirrorFailures = new Map();
 const refreshing = new Map();
+const lastRefresh = new Map();
 
 export const isImportedChat = (id) => /^history-[a-f0-9]{32}$/.test(id);
 
@@ -98,12 +99,20 @@ function mergeMessages(id, source, label, lead, delivered) {
 function writeConversation(record) {
 	const id = conversationId(record.source, record.id);
 	const previous = store.state.conversations.find((entry) => entry.id === id);
-	if (previous && ((!record.signature && record.source !== 'codex') || (previous.imported?.signature && previous.imported.signature === record.signature)
+	if (previous && ((!record.signature && record.source !== 'codex')
 		|| (previous.imported?.sourceVersion ?? 0) > (record.sourceVersion ?? 0))) return 'existing';
+	if (previous?.imported?.signature && previous.imported.signature === record.signature
+		&& previous.imported.historyStatus === record.historyStatus) {
+		if (record.historyStatus) previous.imported.checkedAt = nowIso();
+		return 'existing';
+	}
 	const { label, lead } = sources[record.source];
 	const created = record.createdAt || record.messages.find((message) => message.at)?.at || record.updatedAt || nowIso();
 	const updated = [record.updatedAt, record.messages.findLast((message) => message.at)?.at, created].filter(Boolean).sort().at(-1);
-	const messages = mergeMessages(id, record.source, label, lead, record.messages);
+	const existingMessages = store.state.conversationMessages[id] || [];
+	const savedImportedCount = record.historyStatus && existingMessages.filter((message) => message.metadata?.imported).length;
+	const messages = savedImportedCount > record.messages.length ? existingMessages
+		: mergeMessages(id, record.source, label, lead, record.messages);
 	const lastLocal = messages.findLast((message) => !message.metadata?.imported);
 	const lastActivity = lastLocal?.created_at > updated ? lastLocal.created_at : updated;
 	const entry = previous ?? { id, project_id: 'fusion-main', icon: null, created_at: created, participants: [] };
@@ -111,6 +120,7 @@ function writeConversation(record) {
 		title: record.title, updated_at: lastActivity, last_message_at: lastActivity,
 		imported: { source: record.source, label, archived: record.archived, sourceUpdatedAt: updated,
 			syncedAt: nowIso(), signature: record.signature, sourceVersion: record.sourceVersion, workspace: record.cwd ?? null,
+			...(record.historyStatus ? { historyStatus: record.historyStatus, checkedAt: nowIso() } : {}),
 			...(['codex', 'claude-code'].includes(record.source) ? { nativeThreadId: record.id } : {}) },
 	});
 	if (!previous) store.state.conversations.push(entry);
@@ -143,6 +153,7 @@ export function listHistory({ query = '', source = 'all', offset = 0 }) {
 		conversations: results.slice(offset, offset + 40).map((entry) => ({
 			id: entry.id, title: entry.title, updatedAt: entry.updated_at,
 			source: entry.imported.source, label: entry.imported.label, archived: entry.imported.archived, syncedAt: entry.imported.syncedAt,
+			historyStatus: entry.imported.historyStatus,
 			messageCount: store.state.conversationMessages[entry.id]?.length || 0,
 		})),
 	};
@@ -154,7 +165,10 @@ function runImport(source, { live = false, target = null, fullScan = false } = {
 		sourceErrors: [], startedAt: nowIso(),
 	};
 	const known = Object.fromEntries(store.state.conversations.filter((entry) => entry.imported)
-		.map((entry) => [entry.id, { signature: entry.imported.signature, updatedAt: entry.imported.sourceUpdatedAt || entry.updated_at }]));
+		.map((entry) => [entry.id, {
+			signature: entry.imported.signature, updatedAt: entry.imported.sourceUpdatedAt || entry.updated_at,
+			historyStatus: entry.imported.historyStatus, checkedAt: entry.imported.checkedAt,
+		}]));
 	if (live && !target) {
 		for (const [id, failure] of mirrorFailures) {
 			if (failure.retryAfter > Date.now()) known[id] = { signature: failure.signature };
@@ -241,8 +255,13 @@ export async function refreshCodexConversation(id) {
 	const entry = store.state.conversations.find((conversation) => conversation.id === id);
 	if (entry?.imported?.source !== 'codex') return;
 	if (!refreshing.has(id)) {
+		if (Date.now() - (lastRefresh.get(id) || 0) < 12_000) return;
 		const run = runImport('codex', { live: true, target: id });
-		refreshing.set(id, run.done.finally(() => refreshing.delete(id)));
+		refreshing.set(id, run.done.finally(() => {
+			refreshing.delete(id);
+			lastRefresh.set(id, Date.now());
+			if (lastRefresh.size > 512) lastRefresh.delete(lastRefresh.keys().next().value);
+		}));
 	}
 	// Keep the imported copy usable when the original has been moved or is unavailable.
 	await refreshing.get(id);
