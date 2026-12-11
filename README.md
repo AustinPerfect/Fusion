@@ -118,6 +118,24 @@ FUSION_MODEL_CATALOG=off FUSION_CODEX_SYNC=off FUSION_PROVIDER_SYNC=off ./start-
 
 桌面端专有插件、浏览器与 Computer Use 仍取决于本机 Codex 客户端和 App Server 暴露的接口。原生会话可从两边打开，同一会话有任务运行时请在发起任务的客户端操作。
 
+## 定时任务
+
+打开左侧「定时任务」，或在现有 Fusion 对话里打开日历按钮。任务投递到选定对话，可选择单次或重复计划、明确的时区，以及跟随对话主控或指定节点。列表支持暂停、立即执行和查看每次运行。调度需要本机 Fusion Hub 运行，离线期间的重复任务在恢复服务后按调度策略合并处理。
+
+## 扩展模型
+
+在 Codex 工作台打开「扩展模型」，或者从一条 Fusion 对话点扩展模型按钮，让新会话的提示与回复同步到对应的 Fusion 对话。Fusion 通过 [ACP](https://agentclientprotocol.com/protocol/v1/overview) 接入 [XpressClaw 运行器清单](https://github.com/XpressAI/xpressclaw/blob/9f6f0cd302d03152d2a8174af5cf31b949b7b082/harnesses/runner-versions.json) 中的 17 个运行器，包括 Claude Code、GitHub Copilot、OpenCode、Kimi 和 Qwen。一个运行器可以暴露多个模型，实际可选项由该运行器返回。
+
+每个运行器使用对应的本机 ACP 可执行文件及该工具的登录状态。页面会显示运行器命令及可选的环境变量覆盖。已安装、已连接及实际收到回复分别显示。跨连接继续原会话需要运行器支持 `session/load`。
+
+工作台也支持重命名、归档和恢复 Codex 对话。需要并行尝试时，可以复制同一上下文到分支对话。
+
+## 插件互通
+
+在「工作区工具 → 插件互通」输入本地插件包目录，可以检查 Codex、Claude Code 和 Agent Plugins 清单、技能以及 MCP 传输类型。工作台也能读取本机 Codex 已安装插件。
+
+可复用的部分包括技能文件和 MCP 服务。两端各自声明插件清单、设置运行环境和登录授权。对依赖专属连接器、浏览器、钩子或平台界面的插件，需要按客户端适配。检查入口只读取结构和名称。参考 [OpenAI 插件打包](https://developers.openai.com/plugins/build/plugins)、[Claude 插件清单](https://code.claude.com/docs/en/plugins/manifest-reference) 和 [Claude 插件移植指引](https://developers.openai.com/plugins/guides/submit-claude-plugin)。
+
 ## 在 Codex 中启用自动分工
 
 1. 用原生 Codex 登录 ChatGPT 并打开一次会话，让 Codex 生成模型缓存。随后从 Fusion 源码目录运行 `./start-fusion.sh`。之前以 `FUSION_MODEL_CATALOG=off` 启动时，请停止旧进程并重新启动。终端会输出生成的模型目录路径。

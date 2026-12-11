@@ -2,6 +2,9 @@ import http from 'node:http';
 import { handleCodexNativeRoutes } from './codex-native.mjs';
 import { handleCodexWorkspaceRoutes } from './codex-workspace.mjs';
 import { handleCodexAssistRoutes } from './codex-assist.mjs';
+import { handlePluginPortability } from './plugin-portability.mjs';
+import { handleXpressClawRoutes } from './xpressclaw-models.mjs';
+import { handleScheduleRoutes, startScheduler } from './schedules.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -325,13 +328,14 @@ const server = http.createServer(async (req, res) => {
 		const pathname = url.pathname;
 		const method = req.method || 'GET';
 		const chatId = decodeURIComponent(pathname).match(/^\/api\/(?:fusion\/chats|conversations)\/([^/]+)(?:\/|$)/)?.[1];
-		if (pathname.startsWith('/api/fusion/codex/') || ['/api/fusion/history', '/api/fusion/model-settings', '/api/fusion/chats', '/api/fusion/conversation-links', '/api/fusion/projects'].includes(pathname) || pathname.startsWith('/api/fusion/chats/') || pathname.startsWith('/api/fusion/projects/')
+		if (pathname.startsWith('/api/fusion/codex/') || pathname.startsWith('/api/fusion/plugins/') || pathname.startsWith('/api/fusion/xpressclaw/')
+			|| pathname === '/api/schedules' || pathname.startsWith('/api/schedules/') || ['/api/fusion/history', '/api/fusion/model-settings', '/api/fusion/chats', '/api/fusion/conversation-links', '/api/fusion/projects'].includes(pathname) || pathname.startsWith('/api/fusion/chats/') || pathname.startsWith('/api/fusion/projects/')
 			|| (chatId && (isImportedChat(chatId) || chatId.startsWith('chat-')))) {
 			const allowedHost = [`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`].includes(req.headers.host);
 			const sameOrigin = !req.headers.origin || req.headers.origin === `http://${req.headers.host}`;
 			const fetchSite = req.headers['sec-fetch-site'];
 			if (!allowedHost || !sameOrigin || (fetchSite && !['same-origin', 'none'].includes(fetchSite))) {
-				return sendJson(res, 403, { error: '历史对话只能从本机 Fusion 打开。' });
+				return sendJson(res, 403, { error: '此接口只能从本机 Fusion 打开。' });
 			}
 		}
 
@@ -341,6 +345,9 @@ const server = http.createServer(async (req, res) => {
 			if (await handleCodexNativeRoutes(req, res, url)) return;
 			return sendJson(res, 404, { error: '未知的 Codex 工作台接口。' });
 		}
+
+		if (await handlePluginPortability(req, res, url, { sendJson, readJsonBody })) return;
+		if (await handleXpressClawRoutes(req, res, url, { sendJson, readJsonBody })) return;
 
 		// Transparent Codex proxy for virtual disguised model `fusion-omni` + live activity mirror
 		if (pathname.startsWith('/codex-proxy/')) {
@@ -1034,10 +1041,7 @@ const server = http.createServer(async (req, res) => {
 		if (pathname === '/api/workflows' || pathname.startsWith('/api/workflows/')) {
 			return sendJson(res, 501, { error: '当前 Fusion 服务提供内置的独立复核，通用工作流模板仅供参考。' });
 		}
-		if (pathname === '/api/schedules' && method === 'GET') return sendJson(res, 200, []);
-		if (pathname === '/api/schedules' || pathname.startsWith('/api/schedules/')) {
-			return sendJson(res, 501, { error: '当前 Fusion 服务尚未接入定时任务。' });
-		}
+		if (await handleScheduleRoutes(req, res, url, { sendJson, readJsonBody })) return;
 		if (pathname === '/api/settings/profile') return sendJson(res, 200, { name: process.env.USER || '本机用户', avatar: null });
 		if (pathname === '/api/settings/instance') {
 			return sendJson(res, 200, {
@@ -1092,4 +1096,5 @@ server.listen(PORT, HOST, () => {
 	startCodexMirror();
 	startProjectMirror();
 	startProviderMirrors();
+	startScheduler();
 });

@@ -2,8 +2,8 @@
 	import { onMount, tick, type Snippet } from 'svelte';
 	import { page } from '$app/stores';
 	import {
-		Activity, Archive, ChevronDown, FolderOpen, ListTodo, MessageSquare, Monitor, Moon,
-		PanelLeft, Plus, Search, Settings2, Sun, Terminal, Waypoints, X,
+		Activity, Archive, CalendarClock, ChevronDown, Cpu, FolderOpen, ListTodo, MessageSquare, Monitor, Moon,
+		PanelLeft, Plus, Puzzle, Search, Settings2, Sun, Terminal, Waypoints, X,
 	} from '@lucide/svelte';
 	import { getThemePreference, setThemePreference, type ThemePreference } from '$lib/theme';
 	import { subscribeLiveUpdates } from '$lib/liveUpdates';
@@ -16,8 +16,11 @@
 		{ href: '/projects', label: '项目', icon: FolderOpen },
 		{ href: '/dashboard', label: '控制面板', icon: Activity },
 		{ href: '/history', label: '对话历史', icon: Archive },
+		{ href: '/schedules', label: '定时任务', icon: CalendarClock },
 	];
 	const tools = [
+		{ href: '/models', label: '扩展模型', icon: Cpu },
+		{ href: '/plugins', label: '插件互通', icon: Puzzle },
 		{ href: '/?compose=1', label: '快捷派发', icon: Waypoints },
 		{ href: '/tasks', label: '任务记录', icon: ListTodo },
 		{ href: '/workflows', label: '工作流', icon: Waypoints },

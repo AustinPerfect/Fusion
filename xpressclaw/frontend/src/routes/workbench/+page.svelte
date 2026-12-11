@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { replaceState } from '$app/navigation';
 	import { page } from '$app/stores';
-	import { GitBranch, PanelRight, Waypoints, X } from '@lucide/svelte';
+	import { Cpu, GitBranch, PanelRight, Waypoints, X } from '@lucide/svelte';
 	import FusionCodexWorkbench from '$lib/components/FusionCodexWorkbench.svelte';
 	import FusionCodexWorkspace from '$lib/components/FusionCodexWorkspace.svelte';
 	import FusionCodexAssist from '$lib/components/FusionCodexAssist.svelte';
@@ -14,13 +14,14 @@
 	let promptDraft = $state<{ value: string; id: number }>();
 	let workspaceDraft = $state<{ path: string; id: number }>();
 	let actionId = 0;
+	const lastThreadKey = 'fusion.workbench.last-thread';
 
 	$effect(() => {
 		const requested = $page.url.searchParams.get('thread');
 		const imported = $page.url.searchParams.get('conversation');
 		importError = '';
 		if (requested || !imported) {
-			threadId = requested || '';
+			threadId = requested || lastThread();
 			return;
 		}
 		let stale = false;
@@ -30,7 +31,17 @@
 		return () => { stale = true; };
 	});
 
+	function lastThread() {
+		try { return localStorage.getItem(lastThreadKey) || ''; }
+		catch { return ''; }
+	}
+
 	function rememberThread(id: string) {
+		try {
+			if (id) localStorage.setItem(lastThreadKey, id);
+			else localStorage.removeItem(lastThreadKey);
+		} catch {}
+
 		const url = new URL(location.href);
 		if (id) url.searchParams.set('thread', id);
 		else url.searchParams.delete('thread');
@@ -44,6 +55,7 @@
 <div class="workbench-layout">
 	<div class="workbench-nav">
 		{#if importError}<p role="alert">{importError}</p>{/if}
+		<a class="model-link" href={'/models' + (context.cwd ? '?cwd=' + encodeURIComponent(context.cwd) : '')}><Cpu size={15} />扩展模型</a>
 		<button type="button" aria-pressed={tab === 'git'} onclick={() => tab = tab === 'git' ? '' : 'git'}><GitBranch size={15} />Git 工作区</button>
 		<button type="button" aria-pressed={tab === 'assist'} onclick={() => tab = tab === 'assist' ? '' : 'assist'}><Waypoints size={15} />协作与工作流</button>
 	</div>
@@ -77,8 +89,8 @@
 	.workbench-layout { display:flex; flex-direction:column; width:100%; height:100%; min-height:0; }
 	.workbench-nav { display:flex; align-items:center; justify-content:flex-end; gap:8px; padding:7px 14px; border-bottom:1px solid hsl(var(--border)); }
 	.workbench-nav p { margin-right:auto; color:hsl(var(--destructive)); font-size:12px; overflow-wrap:anywhere; }
-	.workbench-nav button,.tools-area header button { display:inline-flex; align-items:center; gap:5px; padding:4px 8px; border-radius:6px; white-space:nowrap; font-size:12px; }
-	.workbench-nav button:hover,.workbench-nav button[aria-pressed="true"],.tools-area header button:hover { background:hsl(var(--muted)); }
+	.workbench-nav button,.model-link,.tools-area header button { display:inline-flex; align-items:center; gap:5px; padding:4px 8px; border-radius:6px; white-space:nowrap; font-size:12px; }
+	.workbench-nav button:hover,.model-link:hover,.workbench-nav button[aria-pressed="true"],.tools-area header button:hover { background:hsl(var(--muted)); }
 	.workbench-body { display:flex; position:relative; flex:1; min-height:0; min-width:0; }
 	.chat-area { min-width:0; flex:1; }
 	.tools-area { flex:0 0 min(420px,42%); min-width:0; overflow:auto; background:hsl(var(--background)); border-left:1px solid hsl(var(--border)); }

@@ -283,14 +283,15 @@ export function updateChat(id, body) {
 	return chatSnapshot(id);
 }
 
-export function sendChatMessage(id, body) {
+export function sendChatMessage(id, body, { worker = null } = {}) {
 	const prompt = text(body?.prompt, '消息', 8_000);
 	const { room, conversation } = openRoom(id, true);
 	const clientId = text(body?.clientId, '消息编号', 80);
 	const existing = room.turns.find((turn) => turn.clientId === clientId);
 	if (existing) return existing;
 	if (room.turns.some(inProgress)) throw new ChatError(409, '当前主控仍在回复。可先选择下一轮的主控。');
-	const selected = { ...leaders.find((leader) => leader.id === room.lead), ...workerSelection(room.lead, room.modelSettings) };
+	const lead = worker ?? room.lead;
+	const selected = { ...leaders.find((leader) => leader.id === lead), ...workerSelection(lead, room.modelSettings) };
 	const turn = {
 		id: uid('turn'), clientId, worker: selected.id, model: selected.model, effort: selected.effort,
 		status: 'queued', delegationId: null, error: null, startedAt: nowIso(), finishedAt: null,

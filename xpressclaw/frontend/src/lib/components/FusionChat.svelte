@@ -2,7 +2,7 @@
 	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
-	import { Activity, ArrowUp, ChevronDown, FolderOpen, Frame, PanelRight, ShieldCheck, Square, Trash2, X } from '@lucide/svelte';
+	import { Activity, ArrowUp, CalendarClock, ChevronDown, Cpu, FolderOpen, Frame, PanelRight, ShieldCheck, Square, Trash2, X } from '@lucide/svelte';
 	import type { ConversationMessage } from '$lib/api';
 	import { clearComposerDraft, loadComposerDraft, loadComposerTarget, saveComposerDraft, saveComposerTarget } from '$lib/composerDrafts';
 	import { subscribeLiveUpdates, usePaneActive } from '$lib/liveUpdates';
@@ -348,6 +348,10 @@
 		</div>
 		{#if chat}
 			<div class="fusion-chat-toolbar-actions">
+				{#if !isNew && !chat.trashAt}
+					<a class="fusion-toolbar-button" href={'/schedules?conversation=' + encodeURIComponent(chat.canonicalId || conversationId)} aria-label="为此对话设置定时任务" title="为此对话设置定时任务"><CalendarClock size={15} /></a>
+					<a class="fusion-toolbar-button" href={'/models?conversation=' + encodeURIComponent(chat.canonicalId || conversationId) + '&cwd=' + encodeURIComponent(chat.workspace)} aria-label="在此对话使用扩展模型" title="在此对话使用扩展模型"><Cpu size={15} /></a>
+				{/if}
 				{#if !chat.protected && !isNew}
 					{#if chat.trashAt}
 						<button type="button" class="fusion-toolbar-button" disabled={removing} onclick={() => void trashChat(true)}>恢复对话</button>

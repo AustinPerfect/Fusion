@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount, tick, untrack } from 'svelte';
-	import { ArrowUp, ChevronDown, CircleUserRound, FolderOpen, History, ListChecks, Plus, ShieldCheck, Square, Terminal, X } from '@lucide/svelte';
+	import { ArrowUp, ChevronDown, CircleUserRound, FolderOpen, History, ListChecks, MoreHorizontal, Plus, ShieldCheck, Square, Terminal, X } from '@lucide/svelte';
 	import { renderContent } from '$lib/formatMessage';
 	import { loadComposerDraft, saveComposerDraft } from '$lib/composerDrafts';
 	import {
@@ -16,9 +16,10 @@
 		workspaceDraft?: { path: string; id: number };
 	} = $props();
 
-	type Panel = '' | 'history' | 'new' | 'account';
+	type Panel = '' | 'history' | 'new' | 'account' | 'manage';
 	type Page<T> = { data: T[]; nextCursor?: string | null };
 	let panel = $state<Panel>('');
+	let archived = $state(false), titleDraft = $state(''), threadAction = $state('');
 	let threads = $state<Thread[]>([]), listCursor = $state(''), search = $state(''), listBusy = $state(false);
 	let current = $state<Thread | null>(null), currentId = $state(''), cwd = $state(''), newCwd = $state('');
 	let historyCursor = $state(''), historyBusy = $state(false), rows = $state<TimelineEntry[]>([]);
@@ -184,7 +185,7 @@
 		listBusy = true;
 		try {
 			const page = await rpc<Page<Thread>>('thread/list', {
-				limit: 40, modelProviders: [], sortKey: 'updated_at', ...(search.trim() ? { searchTerm: search.trim() } : {}),
+				limit: 40, modelProviders: [], archived, sortKey: 'updated_at', ...(search.trim() ? { searchTerm: search.trim() } : {}),
 				...(more && listCursor ? { cursor: listCursor } : {}),
 			});
 			if (token !== listEpoch) return;
@@ -295,7 +296,7 @@
 	}
 	async function send() {
 		const text = draft.trim(), original = draft, fromId = currentId, token = epoch;
-		if (!text || !ready || opening || busy || (fromId && !attached)) return;
+		if (!text || !ready || opening || busy || threadAction || (fromId && !attached)) return;
 		busy = true; error = '';
 		try {
 			let id = fromId;
@@ -305,7 +306,7 @@
 				id = result.thread.id; currentId = id; current = result.thread; cwd = result.thread.cwd;
 				attached = true; provider = result.thread.modelProvider || ''; model ||= result.model; effort ||= result.reasoningEffort || '';
 				saveComposerDraft(scope(id), draft); saveComposerDraft(scope(''), '');
-				threads = [result.thread, ...threads.filter(t => t.id !== id)];
+				if (!archived) threads = [result.thread, ...threads.filter(t => t.id !== id)];
 				requestedId = id;
 				onThreadChange?.(id);
 			}
@@ -381,6 +382,40 @@
 		const option = models.find(m => m.model === value || m.id === value);
 		if (!option?.supportedReasoningEfforts.some(e => e.reasoningEffort === effort)) effort = option?.defaultReasoningEffort ?? '';
 	}
+	async function manageThread(action: 'rename' | 'fork' | 'archive' | 'restore', id = currentId) {
+		if (!id || !ready || opening || busy || threadAction || (id === currentId && activeTurnId)) return;
+		const name = titleDraft.trim();
+		if (action === 'rename' && !name) return;
+		threadAction = action;
+		error = '';
+		try {
+			switch (action) {
+				case 'rename':
+					await rpc('thread/name/set', { threadId: id, name });
+					if (current?.id === id) current = { ...current, name };
+					panel = '';
+					break;
+				case 'fork': {
+					const { thread } = await rpc<{ thread: Thread }>('thread/fork', { threadId: id, excludeTurns: true });
+					if (!thread.id || thread.id === id) throw new Error('未能建立分支对话。');
+					archived = false;
+					await openThread(thread.id);
+					break;
+				}
+				case 'archive':
+					await rpc('thread/archive', { threadId: id });
+					if (currentId === id) { newCwd = cwd; newThread(); }
+					panel = 'history';
+					archived = true;
+					break;
+				case 'restore':
+					await rpc('thread/unarchive', { threadId: id });
+					break;
+			}
+			await refreshList();
+		} catch (caught) { error = errorText(caught); }
+		finally { threadAction = ''; }
+	}
 	onMount(() => {
 		mounted = true; draft = loadComposerDraft(scope('')); void startBridge();
 		return () => { mounted = false; ++epoch; clearTimeout(timer); source?.close(); };
@@ -396,20 +431,34 @@
 		<nav aria-label="对话操作">
 			<button title="对话历史" aria-label="对话历史" class:chosen={panel === 'history'} disabled={busy} onclick={() => { panel = panel === 'history' ? '' : 'history'; if (panel === 'history') void refreshList(); }}><History size={16}/><span>历史</span></button>
 			<button title="新建对话" aria-label="新建对话" disabled={busy} class:chosen={panel === 'new'} onclick={() => { newCwd = cwd; panel = panel === 'new' ? '' : 'new'; }}><Plus size={16}/><span>新建</span></button>
+			{#if currentId}<button type="button" title="管理对话" aria-label="管理对话" class:chosen={panel === 'manage'} disabled={!current || opening || busy || !!threadAction} onclick={() => {
+				titleDraft = current ? titleFor(current) : '';
+				panel = panel === 'manage' ? '' : 'manage';
+			}}><MoreHorizontal size={17}/></button>{/if}
 			<button title="账户与工具" aria-label="账户与工具" class:chosen={panel === 'account'} onclick={showAccount}><CircleUserRound size={17}/></button>
 		</nav>
 	</header>
 
 	{#if panel}
 		<div class="drawer">
-			<div class="panel-title"><strong>{panel === 'history' ? 'Codex 对话历史' : panel === 'new' ? '新建项目对话' : '账户与工具'}</strong><button aria-label="关闭面板" onclick={() => panel = ''}><X size={15}/></button></div>
+			<div class="panel-title"><strong>{panel === 'history' ? 'Codex 对话历史' : panel === 'new' ? '新建项目对话' : panel === 'manage' ? '管理对话' : '账户与工具'}</strong><button aria-label="关闭面板" onclick={() => panel = ''}><X size={15}/></button></div>
 			{#if panel === 'history'}
 				<input class="field" type="search" value={search} placeholder="搜索 Codex 对话" aria-label="搜索 Codex 对话" oninput={e => searchList(e.currentTarget.value)}/>
+				<div class="options history-filter">
+					<button type="button" class:chosen={!archived} aria-pressed={!archived} disabled={!!threadAction} onclick={() => { archived = false; void refreshList(); }}>当前对话</button>
+					<button type="button" class:chosen={archived} aria-pressed={archived} disabled={!!threadAction} onclick={() => { archived = true; void refreshList(); }}>已归档</button>
+				</div>
 				<div class="thread-list">
 					{#each threads as t (t.id)}
-						<button class:selected={currentId === t.id} disabled={busy} onclick={() => openThread(t.id)}>
-							<span><strong>{titleFor(t)}</strong><small>{folder(t.cwd)}</small></span><time>{formatDate(t.updatedAt)}</time>
-						</button>
+						{#if archived}
+							<div class="archived-row"><span><strong>{titleFor(t)}</strong><small>{folder(t.cwd)}</small></span>
+								<button type="button" disabled={busy || listBusy || !!threadAction} onclick={() => manageThread('restore', t.id)}>恢复</button>
+							</div>
+						{:else}
+							<button class:selected={currentId === t.id} disabled={busy || listBusy || !!threadAction} onclick={() => openThread(t.id)}>
+								<span><strong>{titleFor(t)}</strong><small>{folder(t.cwd)}</small></span><time>{formatDate(t.updatedAt)}</time>
+							</button>
+						{/if}
 					{:else}<p>{listBusy ? '正在读取对话…' : '没有找到对话'}</p>{/each}
 				</div>
 				{#if listCursor}<button class="text-action" disabled={listBusy} onclick={() => refreshList(true)}>加载更多对话</button>{/if}
@@ -419,6 +468,16 @@
 					<input id="native-project-dir" class="field" placeholder="项目的绝对路径，可留空使用默认目录" bind:value={newCwd} pattern="(/.*)?" />
 					<button class="primary" type="submit">打开新对话</button>
 				</form>
+			{:else if panel === 'manage'}
+				<form onsubmit={(event) => { event.preventDefault(); void manageThread('rename'); }}>
+					<label for="native-thread-title">对话名称</label>
+					<input id="native-thread-title" class="field" bind:value={titleDraft} maxlength="120" />
+					<button type="submit" class="primary" disabled={!titleDraft.trim() || !!threadAction || !!activeTurnId}>保存名称</button>
+				</form>
+				<div class="options history-filter">
+					<button type="button" disabled={!!threadAction || !!activeTurnId} onclick={() => manageThread('fork')}>复制上下文到分支对话</button>
+					<button type="button" disabled={!!threadAction || !!activeTurnId} onclick={() => manageThread('archive')}>归档对话</button>
+				</div>
 			{:else}
 				<div class="account-line"><span>{account || '正在读取账户…'}</span><button class="text-action" disabled={loginBusy} onclick={login}>{loginBusy ? '正在获取链接…' : '登录 ChatGPT'}</button></div>
 				{#if loginUrl}<a class="text-action" href={loginUrl} target="_blank" rel="noopener noreferrer">在浏览器中完成登录 ↗</a>{/if}
@@ -443,7 +502,7 @@
 			{#if historyCursor}<button class="older" disabled={historyBusy} onclick={olderTurns}>{historyBusy ? '正在读取…' : '显示更早的对话'}</button>{/if}
 			{#if !rows.length && !currentId}
 				<div class="welcome"><span class="mark"><Terminal size={22}/></span><h2>从哪项工作开始？</h2>
-					{#if threads.length}
+					{#if threads.length && !archived}
 						<h3>最近对话</h3>
 						<div class="recent">{#each threads.slice(0,3) as t (t.id)}
 							<button disabled={busy} onclick={() => openThread(t.id)}><div><strong>{titleFor(t)}</strong><small>{folder(t.cwd)}</small></div><span>↗</span></button>
@@ -532,7 +591,7 @@
 				</div>
 				<div class="send-controls">
 					{#if activeTurnId}<button class="stop" aria-label="停止本轮" title="停止本轮" onclick={interrupt} disabled={busy}><Square size={13}/></button>{/if}
-					<button class="send" aria-label={activeTurnId ? '补充本轮' : '发送消息'} title={activeTurnId ? '补充本轮' : '发送消息'} disabled={!draft.trim() || !ready || opening || busy || (!!currentId && !attached)} onclick={send}><ArrowUp size={18}/></button>
+					<button class="send" aria-label={activeTurnId ? '补充本轮' : '发送消息'} title={activeTurnId ? '补充本轮' : '发送消息'} disabled={!draft.trim() || !ready || opening || busy || !!threadAction || (!!currentId && !attached)} onclick={send}><ArrowUp size={18}/></button>
 				</div>
 			</div>
 		</div>
@@ -564,6 +623,7 @@
 	.transcript { flex:1;min-height:0;overflow:auto;overscroll-behavior:contain; }.reading,.foot { width:min(100%,810px);margin:0 auto;padding:18px clamp(12px,4%,36px); }.reading {display:flex;flex-direction:column;gap:12px;}.empty,.older {align-self:center;}.welcome {padding:clamp(20px,7vh,75px) 0 12px;}.mark {display:inline-flex;color:var(--brand);}
 	.welcome h2 {font-size:clamp(21px,3.8cqw,30px);font-weight:620;letter-spacing:-.035em;margin:8px 0 24px;}.welcome h3 {font-size:12px;color:var(--muted);margin-bottom:8px;font-weight:550;}
 	.recent,.thread-list {display:grid;gap:2px;}.thread-list {margin:7px 0;}.recent button,.thread-list button { width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;border:0;border-radius:7px;padding:8px;background:transparent;color:inherit;}.recent button {border-bottom:1px solid var(--line);border-radius:0;}.recent button>div,.thread-list button>span {min-width:0;}.recent strong,.thread-list strong {font-size:13px;font-weight:500;}.recent button>span {color:var(--muted);}
+	.history-filter {margin:10px 0 4px;}.archived-row {display:flex;align-items:center;justify-content:space-between;padding:6px 8px;gap:8px;}.archived-row>span {min-width:0;}.archived-row button {width:auto;white-space:nowrap;}
 	.user-message {align-self:flex-end;max-width:88%;padding:10px 15px;border-radius:16px;background:var(--soft);white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.65;}
 	.assistant>strong,.plan>strong {font-size:12px;font-weight:650;color:var(--muted);}.prose {font-size:14px;line-height:1.7;overflow-wrap:anywhere;margin-top:4px;}
 	.prose :global(pre),.activity pre,.approval pre {overflow:auto;max-height:340px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);padding:10px;border-radius:7px;font:12px/1.55 ui-monospace,monospace;}
