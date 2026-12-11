@@ -477,7 +477,10 @@ async function importAgy(folder, publish, known, hidden, live) {
 		}
 		await publish({ type: 'discovered', count: candidates.size });
 		let reads = 0;
-		for (const record of candidates.values()) {
+		const recentlyAttempted = (record) => known[conversationId(source, record.id)]?.attemptedAt ?? 0;
+		const ordered = [...candidates.values()];
+		if (live) ordered.sort((a, b) => recentlyAttempted(a) - recentlyAttempted(b));
+		for (const record of ordered) {
 			if (!pending(record)) {
 				await publish({ type: 'existing' });
 				continue;
@@ -514,6 +517,10 @@ async function importDoubao(publish, known, hidden, live, fullScan) {
 		}
 		candidates.push({ id: row.session_id, title: row.title, updatedAt: row.updated_at,
 			updated: Date.parse(timestamp(row.updated_at) || '') || 0, signature });
+	}
+	if (live) {
+		const recentlyAttempted = (record) => known[conversationId('doubao', record.id)]?.attemptedAt ?? 0;
+		candidates.sort((a, b) => recentlyAttempted(a) - recentlyAttempted(b));
 	}
 	const pending = live ? candidates.slice(0, 12) : candidates;
 	if (candidates.length > pending.length) await publish({ type: 'deferred', count: candidates.length - pending.length });

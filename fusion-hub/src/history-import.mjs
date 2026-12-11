@@ -171,8 +171,12 @@ function runImport(source, { live = false, target = null, fullScan = false } = {
 		}]));
 	if (live && !target) {
 		for (const [id, failure] of mirrorFailures) {
-			if (failure.retryAfter > Date.now()) known[id] = { signature: failure.signature };
-			else mirrorFailures.delete(id);
+			const age = Date.now() - failure.attemptedAt;
+			if (age > 24 * 60 * 60_000) { mirrorFailures.delete(id); continue; }
+			known[id] = {
+				...known[id], attemptedAt: failure.attemptedAt,
+				...(failure.retryAfter > Date.now() ? { signature: failure.signature } : {}),
+			};
 		}
 	}
 	const child = fork(workerFile, [source], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
@@ -192,7 +196,11 @@ function runImport(source, { live = false, target = null, fullScan = false } = {
 		} else if (message.type === 'skipped') {
 			stats[message.unavailable ? 'unavailable' : 'empty'] += 1;
 			if (live && !target && message.id && message.signature) {
-				mirrorFailures.set(conversationId(message.source, message.id), { signature: message.signature, retryAfter: Date.now() + 120_000 });
+				const attemptedAt = Date.now();
+				const delay = message.unavailable ? 5 * 60_000 : 20 * 60_000;
+				mirrorFailures.set(conversationId(message.source, message.id), {
+					signature: message.signature, attemptedAt, retryAfter: attemptedAt + delay,
+				});
 			}
 		} else if (message.type === 'source-error') stats.sourceErrors.push((sources[message.source]?.label || source));
 	});
