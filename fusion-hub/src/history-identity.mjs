@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 export function conversationId(source, id) {
-	const provider = source === 'codex' || source === 'doubao' ? source : 'antigravity';
+	const provider = source === 'codex' || source === 'doubao' || source === 'claude-code' ? source : 'antigravity';
 	return 'history-' + createHash('sha256').update(provider + ':' + id).digest('hex').slice(0, 32);
 }
 

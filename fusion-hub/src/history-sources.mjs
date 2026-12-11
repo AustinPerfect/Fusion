@@ -12,9 +12,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createZstdDecompress } from 'node:zlib';
 import { executables } from './executables.mjs';
+import { importClaudeHistory } from './claude-history.mjs';
 
 const home = os.homedir();
-const codexRoot = process.env.FUSION_HISTORY_CODEX_DIR || path.join(home, '.codex');
+const codexRoot = process.env.FUSION_HISTORY_CODEX_DIR || process.env.CODEX_HOME || path.join(home, '.codex');
 const geminiRoot = process.env.FUSION_HISTORY_GEMINI_DIR || path.join(home, '.gemini');
 const { codex: codexBinary, agy: agyBinary, doubao: doubaoBinary } = executables;
 const runCli = promisify(execFile);
@@ -329,7 +330,7 @@ async function codexCandidates({ live, target }) {
 			for (const archived of [false, true]) {
 				let cursor;
 				do {
-					const page = await reader.call('thread/list', { archived, limit: 100, cursor, sourceKinds: [...rootSources].filter((source) => source !== 'mcp') });
+					const page = await reader.call('thread/list', { archived, limit: 100, cursor, sourceKinds: [...rootSources].filter((source) => source !== 'mcp'), modelProviders: [] });
 					for (const t of page.data ?? []) {
 						if (!sessionPattern.test(t.id)) continue;
 						candidates.set(t.id, {
@@ -400,17 +401,28 @@ async function importAgy(folder, publish, known, hidden, live) {
 	const disk = agyDiskIndex(folder);
 	if (!fs.existsSync(path.join(geminiRoot, folder)) || !fs.existsSync(agyBinary)) return;
 	const source = folder === 'antigravity' ? 'antigravity-desktop' : 'antigravity-cli';
-	const versioned = (record) => ({ ...record,
-		signature: createHash('sha256').update(JSON.stringify([record.title, record.cwd, record.updatedAt])).digest('hex'),
-		updated: Date.parse(timestamp(record.updatedAt) || '') || 0,
-	});
+	const versioned = (record) => {
+		const stamp = Date.parse(timestamp(record.updatedAt) || '');
+		const file = Number.isFinite(stamp) ? null : path.join(geminiRoot, folder, 'conversations', record.id + '.db');
+		const stat = file && fs.statSync(file, { throwIfNoEntry: false });
+		const updatedAt = Number.isFinite(stamp) ? record.updatedAt : stat?.mtime.toISOString();
+		const fingerprint = stat ? [record.title, record.cwd, updatedAt, stat.size] : [record.title, record.cwd, updatedAt];
+		return { ...record, updatedAt,
+			signature: createHash('sha256').update(JSON.stringify(fingerprint)).digest('hex'),
+			updated: Date.parse(timestamp(updatedAt) || '') || 0,
+		};
+	};
 	const pending = (record) => {
 		const id = conversationId(source, record.id);
 		const previous = known[id];
 		return !hidden.has(id) && previous?.signature !== versioned(record).signature
 			&& (!live || !previous || previous.signature || Date.parse(previous.updatedAt || '') < versioned(record).updated);
 	};
-	if (live && !disk.files.some((id) => !disk.records.get(id)?.child && pending(disk.records.get(id) || { id }))) return;
+	const diskIds = [...new Set([...disk.files, ...disk.records.keys()])].filter((id) => !disk.records.get(id)?.child);
+	if (live && !diskIds.some((id) => pending(disk.records.get(id) || { id }))) {
+		await publish({ type: 'discovered', count: diskIds.length });
+		return;
+	}
 	let replay = [];
 	let loadingId = null;
 	const reader = rpc(agyBinary, ['acp', '--disable-telemetry', '--app-data-dir', folder], (event) => {
@@ -426,10 +438,9 @@ async function importAgy(folder, publish, known, hidden, live) {
 		await reader.call('initialize', {
 			protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'fusion_history', version: '1.0.0' },
 		}, 15_000);
-		const candidates = new Map(disk.files
-			.filter((id) => !disk.records.get(id)?.child)
-			.map((id) => [id, disk.records.get(id) || { id }]));
+		const candidates = new Map(diskIds.map((id) => [id, disk.records.get(id) || { id }]));
 		let cursor;
+		const seen = new Set();
 		while (!live) {
 			const page = await reader.call('session/list', cursor ? { cursor } : {});
 			for (const item of page.sessions ?? []) {
@@ -441,7 +452,8 @@ async function importAgy(folder, publish, known, hidden, live) {
 				});
 			}
 			cursor = page.nextCursor;
-			if (!cursor) break;
+			if (!cursor || seen.has(cursor)) break;
+			seen.add(cursor);
 		}
 		await publish({ type: 'discovered', count: candidates.size });
 		let reads = 0;
@@ -450,7 +462,8 @@ async function importAgy(folder, publish, known, hidden, live) {
 				await publish({ type: 'existing' });
 				continue;
 			}
-			if (live && reads++ >= 6) break;
+			if (live && reads >= 6) { await publish({ type: 'deferred', count: 1 }); continue; }
+			reads++;
 			const revision = versioned(record);
 			replay = [];
 			loadingId = record.id;
@@ -463,9 +476,9 @@ async function importAgy(folder, publish, known, hidden, live) {
 	} finally { reader.close(); }
 }
 
-async function importDoubao(publish, known, hidden, live) {
+async function importDoubao(publish, known, hidden, live, fullScan) {
 	if (!fs.existsSync(doubaoBinary)) return;
-	const args = ['--list', ...(live ? ['--limit', '50'] : ['--all']), '--json'];
+	const args = ['--list', ...(live && !fullScan ? ['--limit', '50'] : ['--all']), '--json'];
 	const response = JSON.parse((await runCli(doubaoBinary, args, { timeout: 35_000, maxBuffer: 16 * 1024 * 1024 })).stdout);
 	const sessions = response.result?.sessions;
 	if (response.is_error || !Array.isArray(sessions)) throw new Error('豆包会话目录不可用。');
@@ -482,7 +495,8 @@ async function importDoubao(publish, known, hidden, live) {
 		candidates.push({ id: row.session_id, title: row.title, updatedAt: row.updated_at,
 			updated: Date.parse(timestamp(row.updated_at) || '') || 0, signature });
 	}
-	const pending = live ? candidates.slice(0, 8) : candidates;
+	const pending = live ? candidates.slice(0, 12) : candidates;
+	if (candidates.length > pending.length) await publish({ type: 'deferred', count: candidates.length - pending.length });
 	for (let i = 0; i < pending.length; i += 3) await Promise.all(pending.slice(i, i + 3).map(async (record) => {
 		try {
 			const turns = JSON.parse((await runCli(doubaoBinary, ['--export', record.id], { timeout: 25_000, maxBuffer: 24 * 1024 * 1024 })).stdout);
@@ -517,7 +531,7 @@ async function deliver(source, record, messages, publish) {
 }
 
 async function run(source, publish, options) {
-	const { live, target, known, background } = options;
+	const { live, target, known, background, fullScan } = options;
 	const hidden = new Set(background);
 	if (source === 'all' || source === 'codex') {
 		try {
@@ -539,25 +553,26 @@ async function run(source, publish, options) {
 					const signature = createHash('sha256').update(JSON.stringify([record.title, record.archived, stat?.size, stat?.mtimeMs, record.updatedAt])).digest('hex');
 					return { ...record, file: stat ? record.file : null, signature, updated };
 				}).sort((a, b) => b.updated - a.updated);
-				let reads = 0;
+				let reads = 0, deferred = 0;
 				for (const record of records) {
 					const id = conversationId('codex', record.id);
 					if (hidden.has(id) || isBackgroundPrompt(record.title)) {
 						if (!hidden.has(id)) await publish({ type: 'background', source: 'codex', id: record.id });
 						continue;
 					}
-					if (live && !target && (record.sourceKind === 'exec' || !record.file)) continue;
+					if (live && !target && record.sourceKind === 'exec' && !record.file) continue;
 					const previous = known[id];
 					if (record.signature === previous?.signature || (live && !target && previous && !previous.signature
 						&& record.updated < Date.now() - 48 * 60 * 60_000 && record.updated <= Date.parse(previous.updatedAt || '') + 60_000)) {
 						await publish({ type: 'existing' });
 						continue;
 					}
-					if (live && !target && reads >= 6) continue;
+					if (live && !target && reads >= 6) { deferred++; continue; }
 					reads++;
 					try { await deliver('codex', record, await readCodex(record, getReader), publish); }
 					catch { await publish({ type: 'skipped', source: 'codex', id: record.id, signature: record.signature, unavailable: true }); }
 				}
+				if (deferred) await publish({ type: 'deferred', count: deferred });
 			} finally { reader?.close(); }
 		} catch { await publish({ type: 'source-error', source: 'codex' }); }
 	}
@@ -567,8 +582,12 @@ async function run(source, publish, options) {
 			catch { await publish({ type: 'source-error', source: folder === 'antigravity' ? 'antigravity-desktop' : folder }); }
 		}
 	}
+	if (source === 'all' || source === 'claude-code') {
+		try { await importClaudeHistory({ known, hidden, live, target, publish, deliver }); }
+		catch { await publish({ type: 'source-error', source: 'claude-code' }); }
+	}
 	if (source === 'all' || source === 'doubao') {
-		try { await importDoubao(publish, known, hidden, live); }
+		try { await importDoubao(publish, known, hidden, live, fullScan); }
 		catch { await publish({ type: 'source-error', source: 'doubao' }); }
 	}
 }

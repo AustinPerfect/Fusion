@@ -4,6 +4,7 @@ import path from 'node:path';
 import { AcpConnection } from './xpressclaw-acp.mjs';
 import { manifestSource, runners } from './xpressclaw-runners.mjs';
 import { store, nowIso } from './state.mjs';
+import { rememberLinkedHistory } from './history-import.mjs';
 
 const fail = (message, status = 400) => Object.assign(new Error(message), { status });
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
@@ -110,6 +111,10 @@ async function connect(s, fresh) {
 		if (fresh && (typeof result.sessionId !== 'string' || !result.sessionId)) throw fail('适配器未返回原生会话编号。', 502);
 		if (!fresh && result.sessionId && result.sessionId !== s.nativeId) throw fail('适配器返回了其他会话。', 409);
 		if (fresh) s.nativeId = result.sessionId;
+		if (s.conversationId) {
+			const source = { codex: 'codex', claude: 'claude-code', antigravity: 'antigravity-cli' }[s.runner];
+			rememberLinkedHistory(source, s.nativeId);
+		}
 		client.sessionId = s.nativeId;
 		s.resumable = load;
 		s.controls = controls(result);

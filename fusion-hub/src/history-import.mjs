@@ -9,6 +9,7 @@ import { stripMemoryCitation, visibleConversationMessage } from './conversation-
 const workerFile = fileURLToPath(new URL('./history-sources.mjs', import.meta.url));
 const sources = {
 	codex: { label: 'Codex', lead: 'codex-worker' },
+	'claude-code': { label: 'Claude Code', lead: 'codex-worker' },
 	'antigravity-desktop': { label: 'Antigravity 桌面版', lead: 'antigravity' },
 	'antigravity-cli': { label: 'Antigravity CLI', lead: 'antigravity' },
 	doubao: { label: '豆包 CLI', lead: 'deepseek-v4-1-flash' },
@@ -16,6 +17,7 @@ const sources = {
 let job = null;
 let worker = null;
 let mirrorJob = null;
+const providerJobs = new Map();
 const mirrorFailures = new Map();
 const refreshing = new Map();
 
@@ -41,6 +43,10 @@ export function isBackgroundConversation(entry, ids = store.state.backgroundSess
 
 export function rememberBackgroundSession(worker, nativeId) {
 	const source = { 'codex-worker': 'codex', antigravity: 'antigravity-cli', 'deepseek-v4-1-flash': 'doubao' }[worker];
+	rememberLinkedHistory(source, nativeId);
+}
+
+export function rememberLinkedHistory(source, nativeId) {
 	if (!source || typeof nativeId !== 'string' || !nativeId) return;
 	const id = conversationId(source, nativeId);
 	if (store.state.backgroundSessions[id]) return;
@@ -105,7 +111,7 @@ function writeConversation(record) {
 		title: record.title, updated_at: lastActivity, last_message_at: lastActivity,
 		imported: { source: record.source, label, archived: record.archived, sourceUpdatedAt: updated,
 			syncedAt: nowIso(), signature: record.signature, sourceVersion: record.sourceVersion, workspace: record.cwd ?? null,
-			...(record.source === 'codex' ? { nativeThreadId: record.id } : {}) },
+			...(['codex', 'claude-code'].includes(record.source) ? { nativeThreadId: record.id } : {}) },
 	});
 	if (!previous) store.state.conversations.push(entry);
 	store.state.conversationMessages[id] = messages;
@@ -126,14 +132,14 @@ export function listHistory({ query = '', source = 'all', offset = 0 }) {
 	const config = linksForView();
 	const results = store.state.conversations
 		.filter((conversation) => {
-			if (!conversation.imported || isBackgroundConversation(conversation, hidden)) return false;
+			if (!conversation.imported || conversation.trashAt || isBackgroundConversation(conversation, hidden)) return false;
 			if (canonicalConversation(conversation.id, config) !== conversation.id) return false;
 			if (source !== 'all' && conversation.imported.source !== source) return false;
 			return !normalized || conversation.title.toLocaleLowerCase().includes(normalized);
 		})
 		.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
 	return {
-		total: results.length, job, mirror: mirrorJob,
+		total: results.length, job, mirror: mirrorJob, mirrors: Object.fromEntries(providerJobs),
 		conversations: results.slice(offset, offset + 40).map((entry) => ({
 			id: entry.id, title: entry.title, updatedAt: entry.updated_at,
 			source: entry.imported.source, label: entry.imported.label, archived: entry.imported.archived, syncedAt: entry.imported.syncedAt,
@@ -142,9 +148,9 @@ export function listHistory({ query = '', source = 'all', offset = 0 }) {
 	};
 }
 
-function runImport(source, { live = false, target = null } = {}) {
+function runImport(source, { live = false, target = null, fullScan = false } = {}) {
 	const stats = {
-		status: 'running', source, discovered: 0, imported: 0, updated: 0, existing: 0, empty: 0, unavailable: 0,
+		status: 'running', source, discovered: 0, imported: 0, updated: 0, existing: 0, empty: 0, unavailable: 0, deferred: 0, background: 0,
 		sourceErrors: [], startedAt: nowIso(),
 	};
 	const known = Object.fromEntries(store.state.conversations.filter((entry) => entry.imported)
@@ -165,14 +171,16 @@ function runImport(source, { live = false, target = null } = {}) {
 			mirrorFailures.delete(id);
 			stats[writeConversation(message)] += 1;
 		} else if (message.type === 'existing') stats.existing += 1;
+		else if (message.type === 'deferred') stats.deferred += message.count;
 		else if (message.type === 'background') {
-			rememberBackgroundSession(sources[message.source].lead, message.id);
+			stats.background++;
+			rememberLinkedHistory(message.source, message.id);
 		} else if (message.type === 'skipped') {
 			stats[message.unavailable ? 'unavailable' : 'empty'] += 1;
 			if (live && !target && message.id && message.signature) {
 				mirrorFailures.set(conversationId(message.source, message.id), { signature: message.signature, retryAfter: Date.now() + 120_000 });
 			}
-		} else if (message.type === 'source-error') stats.sourceErrors.push(sources[message.source].label);
+		} else if (message.type === 'source-error') stats.sourceErrors.push((sources[message.source]?.label || source));
 	});
 	const finish = (status) => {
 		if (stats.status !== 'running') return;
@@ -188,7 +196,7 @@ function runImport(source, { live = false, target = null } = {}) {
 	const timeout = setTimeout(() => { child.kill(); finish('failed'); }, target ? 45_000 : live ? 180_000 : 1_200_000);
 	child.once('error', () => finish('failed'));
 	child.once('close', (code) => finish(code === 0 && !stats.sourceErrors.length ? 'completed' : 'failed'));
-	child.send({ known, background: [...backgroundIds()], live, target }, (error) => {
+	child.send({ known, background: [...backgroundIds()], live, target, fullScan }, (error) => {
 		if (error) { child.kill(); finish('failed'); }
 	});
 	return { stats, done };
@@ -215,8 +223,15 @@ export function startCodexMirror() {
 
 export function startProviderMirrors() {
 	if (process.env.FUSION_PROVIDER_SYNC === 'off') return;
+	let nextDoubaoFullScan = 0;
 	const poll = async () => {
-		if (!worker) await Promise.all(['antigravity', 'doubao'].map((source) => runImport(source, { live: true }).done));
+		if (!worker) await Promise.all(['antigravity', 'doubao', 'claude-code'].map(async (source) => {
+			const fullScan = source === 'doubao' && Date.now() >= nextDoubaoFullScan;
+			const run = runImport(source, { live: true, fullScan });
+			providerJobs.set(source, run.stats);
+			await run.done;
+			if (fullScan && run.stats.status === 'completed' && !run.stats.deferred) nextDoubaoFullScan = Date.now() + 20 * 60_000;
+		}));
 		setTimeout(poll, 90_000).unref();
 	};
 	setTimeout(poll, 2_500).unref();

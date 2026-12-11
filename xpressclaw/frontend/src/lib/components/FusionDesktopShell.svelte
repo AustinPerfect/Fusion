@@ -26,7 +26,7 @@
 		{ href: '/workflows', label: '工作流', icon: Waypoints },
 	];
 	const sourceNames: Record<string, string> = {
-		codex: 'Codex', 'antigravity-desktop': 'Antigravity', 'antigravity-cli': 'Antigravity CLI', doubao: '豆包 CLI',
+		codex: 'Codex', 'claude-code': 'Claude Code', 'antigravity-desktop': 'Antigravity', 'antigravity-cli': 'Antigravity CLI', doubao: '豆包 CLI',
 	};
 	let sessions = $state<Session[]>([]);
 	let query = $state('');
@@ -175,7 +175,7 @@
 						<a class="fusion-session" href={href} aria-current={activePath === href ? 'page' : undefined} onclick={navigate}
 							title={sourceNames[entry.source ?? ''] ? entry.title + ' · ' + sourceNames[entry.source ?? ''] : entry.title}>
 							{#if entry.source}
-									<i class="fusion-provider-dot" data-provider={entry.source === 'codex' ? 'codex-orchestrator' : entry.source === 'doubao' ? 'deepseek-v4-1-flash' : 'antigravity'} aria-label={sourceNames[entry.source]}></i>
+									<i class="fusion-provider-dot" data-provider={entry.source === 'codex' ? 'codex-orchestrator' : entry.source === 'doubao' ? 'deepseek-v4-1-flash' : entry.source === 'claude-code' ? 'claude-code' : 'antigravity'} aria-label={sourceNames[entry.source]}></i>
 							{:else}
 								<MessageSquare size={13} strokeWidth={1.65} />
 							{/if}

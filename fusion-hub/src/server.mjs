@@ -530,7 +530,7 @@ const server = http.createServer(async (req, res) => {
 			}
 			if (method === 'POST') {
 				const source = (await readJsonBody(req)).source || 'all';
-				if (!['all', 'codex', 'antigravity', 'doubao'].includes(source)) return sendJson(res, 400, { error: '请选择有效的对话来源。' });
+				if (!['all', 'codex', 'antigravity', 'doubao', 'claude-code'].includes(source)) return sendJson(res, 400, { error: '请选择有效的对话来源。' });
 				return sendJson(res, 202, startHistoryImport(source));
 			}
 			return sendJson(res, 405, { error: '历史对话接口不支持此请求方法。' });

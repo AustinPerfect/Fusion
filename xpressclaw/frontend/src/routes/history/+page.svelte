@@ -6,13 +6,14 @@
 	type Entry = { id: string; title: string; updatedAt: string; label: string; archived: boolean; messageCount: number };
 	type ImportJob = {
 		status: 'running' | 'completed' | 'failed'; discovered: number; imported: number; existing: number;
-		empty: number; unavailable: number; sourceErrors: string[]; updated?: number;
+		empty: number; unavailable: number; sourceErrors: string[]; updated?: number; deferred?: number;
 	};
-	type History = { total: number; conversations: Entry[]; job: ImportJob | null; mirror: ImportJob | null };
+	type History = { total: number; conversations: Entry[]; job: ImportJob | null; mirror: ImportJob | null; mirrors?: Record<string, ImportJob> };
 	type Removed = { id: string; title: string; trashAt: string };
 
 	const endpoint = '/api/fusion/history';
 	const pageSize = 40;
+	const sourceTitles: Record<string, string> = { codex: 'Codex', 'claude-code': 'Claude Code', antigravity: 'Antigravity', doubao: '豆包 CLI' };
 	const formatDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 	let history = $state<History | null>(null);
 	let removed = $state<Removed[]>([]);
@@ -26,6 +27,8 @@
 	let starting = $state(false);
 	let error = $state('');
 	let generation = 0;
+	let mirrored = $derived(history ? Object.entries({ codex: history.mirror, ...history.mirrors }).flatMap(([provider, job]) =>
+		job ? [{ name: sourceTitles[provider] || provider, job }] : []) : []);
 
 	async function load() {
 		const requestId = ++generation;
@@ -110,7 +113,7 @@
 	<header class="flex flex-wrap items-center justify-between gap-3">
 		<div>
 			<h1 class="text-xl font-semibold">{trash ? '已移除对话' : '对话历史'}</h1>
-			{#if !trash}<p class="mt-1 text-sm text-muted-foreground">自动跟进 Codex、Antigravity 与豆包 CLI 对话。可一键补录历史。</p>{/if}
+			{#if !trash}<p class="mt-1 text-sm text-muted-foreground">自动跟进 Codex、Claude Code、Antigravity 和豆包 CLI 的本机对话。</p>{/if}
 		</div>
 		<div class="flex items-center gap-3">
 			<a href={trash ? '/history' : '/history?view=trash'} class="inline-flex items-center gap-2 text-sm text-primary hover:underline">
@@ -146,8 +149,19 @@
 			</ul>
 		{:else}<p class="text-sm text-muted-foreground">暂无已移除对话。</p>{/if}
 	{:else}
-	{#if history?.mirror?.status === 'failed'}
-		<p class="text-sm text-muted-foreground" role="status">本机同步暂时未完成，后台会继续重试。</p>
+	{#if mirrored.length}
+		<details class="rounded-md border border-border px-3 py-2 text-sm">
+			<summary class="cursor-pointer">后台同步状态</summary>
+			<ul class="mt-2 space-y-1 text-xs text-muted-foreground">
+				{#each mirrored as { name, job } (name)}
+					<li>{name} · {job.status === 'running' ? '正在扫描' : job.status === 'failed' ? '待重试' : '最近扫描完成'} · 发现 {job.discovered} 条
+						{#if job.deferred} · 待补录 {job.deferred} 条{/if}
+						{#if job.unavailable} · 当前无法读取 {job.unavailable} 条{/if}
+						{#if job.sourceErrors.length} · {job.sourceErrors.join('、')}{/if}
+					</li>
+				{/each}
+			</ul>
+		</details>
 	{/if}
 	{#if history?.job}
 		{@const job = history.job}
@@ -169,6 +183,7 @@
 		<select value={source} aria-label="按来源筛选" onchange={(event) => { source = event.currentTarget.value; filter(); }} class="rounded-md border border-border bg-background px-2 py-2 text-sm">
 			<option value="all">全部来源</option>
 			<option value="codex">Codex</option>
+			<option value="claude-code">Claude Code</option>
 			<option value="antigravity-desktop">Antigravity 桌面版</option>
 			<option value="antigravity-cli">Antigravity CLI</option>
 			<option value="doubao">豆包 CLI</option>
