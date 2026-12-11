@@ -104,7 +104,8 @@ function writeConversation(record) {
 	Object.assign(entry, {
 		title: record.title, updated_at: lastActivity, last_message_at: lastActivity,
 		imported: { source: record.source, label, archived: record.archived, sourceUpdatedAt: updated,
-			syncedAt: nowIso(), signature: record.signature, sourceVersion: record.sourceVersion, workspace: record.cwd ?? null },
+			syncedAt: nowIso(), signature: record.signature, sourceVersion: record.sourceVersion, workspace: record.cwd ?? null,
+			...(record.source === 'codex' ? { nativeThreadId: record.id } : {}) },
 	});
 	if (!previous) store.state.conversations.push(entry);
 	store.state.conversationMessages[id] = messages;

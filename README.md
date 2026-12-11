@@ -110,6 +110,14 @@ Fusion 默认把状态和项目索引保存在 `~/.fusion-hub/`。用 `FUSION_DA
 FUSION_MODEL_CATALOG=off FUSION_CODEX_SYNC=off FUSION_PROVIDER_SYNC=off ./start-fusion.sh
 ~~~
 
+## Codex 工作台
+
+启动 Fusion 后，在左侧打开「Codex 工作台」，或者在已导入的 Codex 对话里点击「在原生对话继续」。工作台调用本机 Codex CLI 的 [App Server](https://learn.chatgpt.com/docs/app-server)，使用原对话 ID、工作目录和服务提供商。建议使用 Codex CLI 0.172 或更新版本。CLI 沿用本机配置和登录。
+
+工作台可以协助你继续旧对话、查看实时活动、应答权限请求、检查 Git 改动、暂存和撤回暂存，以及创建工作树。协作与工作流面板提供验证清单、命令排查、原生代码审查、断点、单模型交接、交叉复核、共享笔记与 Markdown 导出。派发前可以在同一面板编辑要交接的内容。独立交叉复核由 Antigravity 和 DeepSeek 分别执行，Codex 汇总。
+
+桌面端专有插件、浏览器与 Computer Use 仍取决于本机 Codex 客户端和 App Server 暴露的接口。原生会话可从两边打开，同一会话有任务运行时请在发起任务的客户端操作。
+
 ## 在 Codex 中启用自动分工
 
 1. 用原生 Codex 登录 ChatGPT 并打开一次会话，让 Codex 生成模型缓存。随后从 Fusion 源码目录运行 `./start-fusion.sh`。之前以 `FUSION_MODEL_CATALOG=off` 启动时，请停止旧进程并重新启动。终端会输出生成的模型目录路径。

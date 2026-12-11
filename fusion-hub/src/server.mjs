@@ -1,4 +1,7 @@
 import http from 'node:http';
+import { handleCodexNativeRoutes } from './codex-native.mjs';
+import { handleCodexWorkspaceRoutes } from './codex-workspace.mjs';
+import { handleCodexAssistRoutes } from './codex-assist.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -322,7 +325,7 @@ const server = http.createServer(async (req, res) => {
 		const pathname = url.pathname;
 		const method = req.method || 'GET';
 		const chatId = decodeURIComponent(pathname).match(/^\/api\/(?:fusion\/chats|conversations)\/([^/]+)(?:\/|$)/)?.[1];
-		if (['/api/fusion/history', '/api/fusion/model-settings', '/api/fusion/chats', '/api/fusion/conversation-links', '/api/fusion/projects'].includes(pathname) || pathname.startsWith('/api/fusion/chats/') || pathname.startsWith('/api/fusion/projects/')
+		if (pathname.startsWith('/api/fusion/codex/') || ['/api/fusion/history', '/api/fusion/model-settings', '/api/fusion/chats', '/api/fusion/conversation-links', '/api/fusion/projects'].includes(pathname) || pathname.startsWith('/api/fusion/chats/') || pathname.startsWith('/api/fusion/projects/')
 			|| (chatId && (isImportedChat(chatId) || chatId.startsWith('chat-')))) {
 			const allowedHost = [`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`].includes(req.headers.host);
 			const sameOrigin = !req.headers.origin || req.headers.origin === `http://${req.headers.host}`;
@@ -330,6 +333,13 @@ const server = http.createServer(async (req, res) => {
 			if (!allowedHost || !sameOrigin || (fetchSite && !['same-origin', 'none'].includes(fetchSite))) {
 				return sendJson(res, 403, { error: '历史对话只能从本机 Fusion 打开。' });
 			}
+		}
+
+		if (pathname.startsWith('/api/fusion/codex/')) {
+			if (await handleCodexWorkspaceRoutes(req, res, url)) return;
+			if (await handleCodexAssistRoutes(req, res, url, { sendJson, readJsonBody })) return;
+			if (await handleCodexNativeRoutes(req, res, url)) return;
+			return sendJson(res, 404, { error: '未知的 Codex 工作台接口。' });
 		}
 
 		// Transparent Codex proxy for virtual disguised model `fusion-omni` + live activity mirror

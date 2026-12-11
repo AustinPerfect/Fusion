@@ -3,7 +3,7 @@
 	import { page } from '$app/stores';
 	import {
 		Activity, Archive, ChevronDown, FolderOpen, ListTodo, MessageSquare, Monitor, Moon,
-		PanelLeft, Plus, Search, Settings2, Sun, Waypoints, X,
+		PanelLeft, Plus, Search, Settings2, Sun, Terminal, Waypoints, X,
 	} from '@lucide/svelte';
 	import { getThemePreference, setThemePreference, type ThemePreference } from '$lib/theme';
 	import { subscribeLiveUpdates } from '$lib/liveUpdates';
@@ -12,6 +12,7 @@
 	type Session = { id: string; title: string; updatedAt: string; source: string | null; projectId: string | null; projectName: string | null };
 	let { children }: { children: Snippet } = $props();
 	const routes = [
+		{ href: '/workbench', label: 'Codex 工作台', icon: Terminal },
 		{ href: '/projects', label: '项目', icon: FolderOpen },
 		{ href: '/dashboard', label: '控制面板', icon: Activity },
 		{ href: '/history', label: '对话历史', icon: Archive },

@@ -334,6 +334,9 @@
 			{:else if conversationId === 'conv-codex-main'}
 				<p>共享任务与模型活动</p>
 			{/if}
+			{#if chat?.imported?.source === 'codex'}
+				<a class="text-xs text-primary hover:underline" href={'/workbench?conversation=' + encodeURIComponent(conversationId)}>在原生对话继续</a>
+			{/if}
 			{#if chat?.sources?.length}
 				<a class="text-xs text-primary hover:underline" href={'/settings?group=' + encodeURIComponent(conversationId) + '#fusion-conversations'}>已合并 {chat.sources.length} 份记录</a>
 			{/if}
