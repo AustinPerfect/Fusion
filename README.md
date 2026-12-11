@@ -146,6 +146,16 @@ codex mcp list
 
 使用自定义 Hub 端口时，在 `--` 前加入 `--env FUSION_HUB_URL=http://127.0.0.1:8936 --env FUSION_PORT=8936`，并换成实际端口。
 
+### Fusion Hub 断开时继续使用普通 GPT
+
+如果 Codex 已配置通过 Fusion 转发，macOS 上可启用独立后备网关。
+
+~~~sh
+./macos/install-codex-gateway.sh
+~~~
+
+网关就绪后，把 Codex 使用的 `[model_providers.fusion]` 下的 `base_url` 改成 `http://127.0.0.1:8937/codex-proxy/v1`，然后重新打开 Codex。保留原供应商名称和其他设置。Hub 在线时，网关按原方式同步活动。Hub 暂时离线时，网关将普通 GPT 请求直接送到 Codex 上游；`fusion-omni` 的协作仍需要 Hub。已发出的请求若中途断开，可以在当前对话重试该轮。
+
 Antigravity 的桌面操作扩展和 macOS 改进发布在 [Antigravity Computer Use](https://github.com/AustinPerfect/antigravity-computer-use)。画布指针与桌面操作是独立功能。
 
 ## 许可

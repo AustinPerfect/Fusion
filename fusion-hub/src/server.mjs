@@ -274,6 +274,10 @@ function serveStaticFile(req, res, pathname) {
 		const htmlCandidate = `${filePath}.html`;
 		if (fs.existsSync(htmlCandidate) && !fs.statSync(htmlCandidate).isDirectory()) {
 			filePath = htmlCandidate;
+		} else if (safeRel.startsWith('/_app/')) {
+			res.writeHead(404);
+			res.end('Not found');
+			return;
 		} else {
 			filePath = path.join(FRONTEND_BUILD_DIR, 'index.html');
 		}
@@ -284,8 +288,22 @@ function serveStaticFile(req, res, pathname) {
 		return;
 	}
 	const ext = path.extname(filePath);
-	res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-	fs.createReadStream(filePath).pipe(res);
+	res.setHeader('Content-Type', MIME_TYPES[ext] || 'application/octet-stream');
+	if (req.method === 'HEAD') return res.end();
+
+	const stream = fs.createReadStream(filePath);
+	stream.on('error', (error) => {
+		console.warn('[fusion-hub] 无法读取前端文件:', filePath, error.code || error.message);
+		if (res.destroyed) return;
+		if (res.headersSent) {
+			res.destroy();
+			return;
+		}
+		res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+		res.end('前端文件暂时无法读取，请刷新重试。');
+	});
+	res.once('close', () => stream.destroy());
+	stream.pipe(res);
 }
 
 const server = http.createServer(async (req, res) => {

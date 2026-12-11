@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { pipeline } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createZstdDecompress } from 'node:zlib';
@@ -174,15 +175,19 @@ function fromCodexTurns(turns) {
 
 async function* rolloutLines(file) {
 	const input = fs.createReadStream(file);
-	const stream = file.endsWith('.zst') ? input.pipe(createZstdDecompress()) : input;
-	if (stream !== input) input.on('error', (error) => stream.destroy(error));
-	const lines = createInterface({ input: stream, crlfDelay: Infinity });
+	const stream = file.endsWith('.zst') ? createZstdDecompress() : input;
+	if (stream !== input) pipeline(input, stream, () => {});
+	let tail = '';
 	try {
-		yield* lines;
+		for await (const chunk of stream.setEncoding('utf8')) {
+			const lines = (tail + chunk).split('\n');
+			tail = lines.pop();
+			for (const line of lines) yield line.replace(/\r$/, '');
+		}
+		if (tail) yield tail.replace(/\r$/, '');
 	} finally {
-		lines.close();
 		stream.destroy();
-		input.destroy();
+		if (stream !== input) input.destroy();
 	}
 }
 

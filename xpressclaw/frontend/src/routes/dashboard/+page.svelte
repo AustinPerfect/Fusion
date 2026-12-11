@@ -55,6 +55,8 @@
 	let eventSource: EventSource | null = null;
 	let inStreamErrorSource: EventSource | null = null;
 	let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+	let initialRetryTimer: ReturnType<typeof setTimeout> | null = null;
+	let initialRetryDelay = 1000;
 	let activeSummaryRefresh: {
 		generation: number;
 		projectId: string;
@@ -112,6 +114,7 @@
 		const cameOnline = () => {
 			liveState = 'reconnecting';
 			if (!eventSource && snapshot) connectStream(snapshot.cursor);
+			if (!snapshot && !loading) void loadDashboard();
 		};
 		updateClockState();
 		document.addEventListener('visibilitychange', visibilityChanged);
@@ -126,6 +129,7 @@
 			if (clockTimer) clearInterval(clockTimer);
 			if (rollingWindowTimer) clearInterval(rollingWindowTimer);
 			if (refreshTimer) clearTimeout(refreshTimer);
+			if (initialRetryTimer) clearTimeout(initialRetryTimer);
 			for (const timer of animationTimers) clearTimeout(timer);
 			document.removeEventListener('visibilitychange', visibilityChanged);
 			window.removeEventListener('offline', wentOffline);
@@ -137,6 +141,8 @@
 		const generation = ++loadGeneration;
 		const requestedProjectId = projectId;
 		const requestedRange = range;
+		if (initialRetryTimer) clearTimeout(initialRetryTimer);
+		initialRetryTimer = null;
 		paginationGeneration += 1;
 		summaryRefreshGeneration += 1;
 		activeSummaryRefresh = null;
@@ -165,6 +171,7 @@
 				!mounted || generation !== loadGeneration
 				|| requestedProjectId !== projectId || requestedRange !== range
 			) return;
+			initialRetryDelay = 1000;
 			projectOptions = loaded.projects;
 			snapshot = loaded;
 			feed = uniqueEvents(loaded.feed.events).slice(0, 160);
@@ -182,8 +189,16 @@
 				return;
 			}
 			loading = false;
-			error = caught instanceof Error ? caught.message : 'Control center could not be loaded.';
+			const retryable = !(caught instanceof ApiError) || caught.status >= 500;
+			error = retryable ? '暂时无法加载控制面板，连接恢复后会自动重试。' : caught.message;
 			liveState = navigator.onLine ? 'reconnecting' : 'offline';
+			if (retryable && navigator.onLine) {
+				initialRetryTimer = setTimeout(() => {
+					initialRetryTimer = null;
+					if (mounted && navigator.onLine && generation === loadGeneration) void loadDashboard();
+				}, initialRetryDelay);
+				initialRetryDelay = Math.min(initialRetryDelay * 2, 10000);
+			}
 		}
 	}
 
