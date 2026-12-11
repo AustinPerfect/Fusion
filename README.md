@@ -1,4 +1,4 @@
-# Fusion（Canary/The First Version）
+# Fusion Jupiter
 
 Fusion 是本机多模型协作工作台。它把 Codex、Antigravity 和豆包 CLI 的对话与工具操作放进统一界面，自动根据模型特长分配模型，**省钱，高效，好用**。按项目整理，并且支持画布+多鼠标（此版本所会有很多bug）
 
@@ -8,6 +8,12 @@ Fusion 是本机多模型协作工作台。它把 Codex、Antigravity 和豆包 
 - 画布支持形状、笔迹、连线、图层、选区交给模型和最多 160 个画布内指针。指针状态由 Fusion 在画布内同步。
 
 [模型分工规则](AGENTS.md#模型自动分工) · [贡献指南](CONTRIBUTING.md) · [安全问题报告](SECURITY.md) · [GPL-3.0 许可](LICENSE)
+
+## 版本路线
+
+Earth → Mars → **Jupiter** → Saturn
+
+当前版本为 **Jupiter（0.6.0）**。[下载与更新说明](https://github.com/AustinPerfect/Fusion/releases/tag/jupiter)
 
 ## macOS 安装包
 

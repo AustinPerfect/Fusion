@@ -27,6 +27,7 @@ import { visibleConversationMessage } from './conversation-content.mjs';
 import { assignProject, catalogStatus, getProject, ProjectError, startProjectMirror, syncProjects } from './projects.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const { version, releaseName } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const PORT = Number(process.env.FUSION_PORT || 8935);
 const HOST = process.env.FUSION_HOST || '127.0.0.1';
 const FRONTEND_BUILD_DIR = process.env.FUSION_FRONTEND_BUILD || path.resolve(__dirname, '../../xpressclaw/frontend/build');
@@ -376,7 +377,8 @@ const server = http.createServer(async (req, res) => {
 		if (pathname === '/api/health') {
 			return sendJson(res, 200, {
 				status: 'ok',
-				version: '0.5.0-fusion-zh',
+				version,
+				release: releaseName,
 				build: 'local',
 				git_hash: 'fusion',
 			});

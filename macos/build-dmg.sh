@@ -3,7 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="${1:-$ROOT_DIR/build/releases}"
-VERSION="0.5.0"
+VERSION="$(node -p 'require(process.argv[1]).version' "$ROOT_DIR/fusion-hub/package.json")"
+RELEASE_NAME="$(node -p 'require(process.argv[1]).releaseName' "$ROOT_DIR/fusion-hub/package.json")"
 NODE_VERSION="22.24.0"
 TARGET_OS="14.0"
 
@@ -29,7 +30,7 @@ esac
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
-DMG="$OUT_DIR/Fusion-$VERSION-macOS-$ARCH.dmg"
+DMG="$OUT_DIR/Fusion-$RELEASE_NAME-$VERSION-macOS-$ARCH.dmg"
 if [[ -e "$DMG" ]]; then
   echo "安装包已存在：$DMG" >&2
   exit 1
@@ -78,7 +79,7 @@ codesign --verify --deep --strict "$VOLUME/Fusion.app"
 
 ln -s /Applications "$VOLUME/Applications"
 cat > "$VOLUME/安装说明.txt" <<INSTALL_NOTES
-Fusion $VERSION
+Fusion $RELEASE_NAME ($VERSION)
 
 1. 把 Fusion.app 拖到 Applications。
 2. 在「应用程序」里打开 Fusion。应用会启动本机 Fusion Hub，或复用已运行的 Hub。
