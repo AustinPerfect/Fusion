@@ -6,6 +6,10 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     private let startURL: URL
     private var window: NSWindow?
     private var webView: WKWebView?
+    private lazy var browser = FusionBrowser(workspaceURL: startURL)
+    private lazy var panes = NSSegmentedControl(labels: ["工作台", "浏览器"], trackingMode: .selectOne,
+                                                target: self, action: #selector(selectPane))
+    private var browsing = false
 
     init(startURL: URL) {
         self.startURL = startURL
@@ -26,7 +30,7 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         )
         mainWindow.title = "Fusion"
         mainWindow.minSize = NSSize(width: 440, height: 480)
-        mainWindow.contentView = view
+        mainWindow.contentView = contentView(for: view)
         mainWindow.center()
         mainWindow.setFrameAutosaveName("Fusion 主窗口")
         window = mainWindow
@@ -38,6 +42,56 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    private func contentView(for workspace: WKWebView) -> NSView {
+        panes.selectedSegment = 0
+        panes.setAccessibilityLabel("Fusion 视图")
+        let header = NSStackView(views: [panes])
+        header.alignment = .centerY
+        header.edgeInsets = NSEdgeInsets(top: 6, left: 13, bottom: 6, right: 13)
+        let container = NSView()
+        let browserView = browser.view
+        browserView.isHidden = true
+        for pane in [workspace as NSView, browserView as NSView] {
+            pane.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(pane)
+            NSLayoutConstraint.activate([
+                pane.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                pane.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                pane.topAnchor.constraint(equalTo: container.topAnchor),
+                pane.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+            ])
+        }
+        let separator = NSBox()
+        separator.boxType = .separator
+        let stack = NSStackView(views: [header, separator, container])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 0
+        NSLayoutConstraint.activate([header, separator, container].map { child in
+            child.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        })
+        container.setContentHuggingPriority(.defaultLow, for: .vertical)
+        return stack
+    }
+
+    @objc private func selectPane() {
+        browsing = panes.selectedSegment == 1
+        webView?.isHidden = browsing
+        browser.view.isHidden = !browsing
+        if browsing { browser.focusAddress() }
+        else { window?.makeFirstResponder(webView) }
+    }
+
+    @objc private func showWorkspace() {
+        panes.selectedSegment = 0
+        selectPane()
+    }
+
+    @objc private func showBrowser() {
+        panes.selectedSegment = 1
+        selectPane()
     }
 
     private func installMenu() {
@@ -65,17 +119,31 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         view.addItem(withTitle: "返回", action: #selector(goBack), keyEquivalent: "[").target = self
         view.addItem(withTitle: "前进", action: #selector(goForward), keyEquivalent: "]").target = self
         view.addItem(withTitle: "刷新", action: #selector(reload), keyEquivalent: "r").target = self
-        view.addItem(withTitle: "在浏览器中打开", action: #selector(openInBrowser), keyEquivalent: "").target = self
+        view.addItem(.separator())
+        view.addItem(withTitle: "显示工作台", action: #selector(showWorkspace), keyEquivalent: "1").target = self
+        view.addItem(withTitle: "打开浏览器地址栏", action: #selector(showBrowser), keyEquivalent: "l").target = self
+        view.addItem(withTitle: "用系统浏览器打开", action: #selector(openInBrowser), keyEquivalent: "").target = self
         NSApp.mainMenu = main
     }
 
-    @objc private func goBack() { webView?.goBack() }
-    @objc private func goForward() { webView?.goForward() }
+    @objc private func goBack() {
+        if browsing { browser.goBack() } else { webView?.goBack() }
+    }
+    @objc private func goForward() {
+        if browsing { browser.goForward() } else { webView?.goForward() }
+    }
     @objc private func reload() {
+        if browsing { browser.reload() }
+        else { reloadWorkspace() }
+    }
+    private func reloadWorkspace() {
         if let webView, webView.url == nil { webView.load(URLRequest(url: startURL)) }
         else { webView?.reloadFromOrigin() }
     }
-    @objc private func openInBrowser() { NSWorkspace.shared.open(webView?.url ?? startURL) }
+    @objc private func openInBrowser() {
+        if browsing { browser.openInSystemBrowser() }
+        else { NSWorkspace.shared.open(webView?.url ?? startURL) }
+    }
 
     func webView(
         _ webView: WKWebView,
@@ -94,7 +162,8 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             if local {
                 webView.load(navigationAction.request)
             } else if navigationAction.navigationType == .linkActivated && ["http", "https"].contains(url.scheme ?? "") {
-                NSWorkspace.shared.open(url)
+                showBrowser()
+                browser.open(url)
             }
         }
     }
@@ -111,7 +180,7 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         alert.addButton(withTitle: "重试")
         alert.addButton(withTitle: "关闭")
         alert.beginSheetModal(for: window) { result in
-            if result == .alertFirstButtonReturn { self.reload() }
+            if result == .alertFirstButtonReturn { self.reloadWorkspace() }
         }
     }
 

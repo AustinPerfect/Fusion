@@ -2,7 +2,7 @@
 	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
-	import { Activity, ArrowUp, CalendarClock, ChevronDown, Cpu, FolderOpen, Frame, PanelRight, ShieldCheck, Square, Trash2, X } from '@lucide/svelte';
+	import { Activity, ArrowUp, CalendarClock, ChevronDown, Cpu, FolderOpen, Frame, PanelRight, RefreshCw, ShieldCheck, Square, Trash2, X } from '@lucide/svelte';
 	import type { ConversationMessage } from '$lib/api';
 	import { clearComposerDraft, loadComposerDraft, loadComposerTarget, saveComposerDraft, saveComposerTarget } from '$lib/composerDrafts';
 	import { subscribeLiveUpdates, usePaneActive } from '$lib/liveUpdates';
@@ -23,11 +23,12 @@
 		title: string | null; workspace: string; lead: string; notes: string;
 		protected: boolean; trashAt: string | null;
 		canonicalId?: string; sources?: string[]; grouped?: boolean; relatedRuns?: Run[];
+		historySync?: { status: 'checking' | 'current' | 'unavailable'; checkedAt: string | null } | null;
 		projectId?: string | null; projectName?: string | null;
 		liveCodex?: { id: string; model: string; activities: FusionActivity[]; generating: boolean }[];
 		imported: { label: string; source: string; syncedAt?: string; historyStatus?: 'index-only' | 'partial' } | null;
 		models: { id: string; name: string; model: string; effort?: string | null; available: boolean; hasSession: boolean }[];
-		messages: ConversationMessage[]; hasEarlier: boolean; turns: Turn[]; reviews: ChatReview[]; linkedRuns: Run[];
+		messages: ConversationMessage[]; messageCount?: number; hasEarlier: boolean; turns: Turn[]; reviews: ChatReview[]; linkedRuns: Run[];
 	};
 
 	let { conversationId }: { conversationId: string } = $props();
@@ -112,11 +113,11 @@
 		return result;
 	}
 
-	async function load(forceScroll = false) {
+	async function load(forceScroll = false, sync = forceScroll) {
 		const generation = ++lastRequest;
 		const pinnedToEnd = !scrollBox || scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight < 90;
 		try {
-			const snapshot = await request<Snapshot>();
+			const snapshot = await request<Snapshot>(sync && !isNew ? '?sync=1' : '');
 			if (generation !== lastRequest) return;
 			if (!snapshot.models) throw new Error('当前服务尚未加载应用对话。');
 			if (snapshot.canonicalId && snapshot.canonicalId !== conversationId) {
@@ -330,10 +331,12 @@
 		<div class="fusion-chat-title">
 			<h1 title={roomTitle}>{roomTitle}</h1>
 			{#if chat?.imported}
-				<p>{chat.imported.label}{#if chat.imported.syncedAt} <span>· 本机同步至 <time datetime={chat.imported.syncedAt}>{syncDate.format(new Date(chat.imported.syncedAt))}</time></span>{:else} <span>· 本机历史</span>{/if}</p>
+				<p>{chat.imported.label}{#if chat.imported.syncedAt} <span>· 本机同步至 <time datetime={chat.imported.syncedAt}>{syncDate.format(new Date(chat.imported.syncedAt))}</time></span>{:else} <span>· 本机历史</span>{/if}{#if chat.messageCount !== undefined} <span>· {chat.messageCount} 条消息</span>{/if}</p>
 			{:else if conversationId === 'conv-codex-main'}
 				<p>共享任务与模型活动</p>
 			{/if}
+			{#if chat?.historySync?.status === 'checking'}<p role="status">正在同步原对话…</p>
+			{:else if chat?.historySync?.status === 'unavailable'}<p role="status">部分原始记录暂不可读，已保留可显示的历史。</p>{/if}
 			{#if chat?.imported?.source === 'codex'}
 				<a class="text-xs text-primary hover:underline" href={'/workbench?conversation=' + encodeURIComponent(conversationId)}>在原生对话继续</a>
 				{#if chat.imported.historyStatus === 'index-only'}<p>已收录，暂无可读消息</p>
@@ -351,6 +354,9 @@
 		{#if chat}
 			<div class="fusion-chat-toolbar-actions">
 				{#if !isNew && !chat.trashAt}
+					{#if chat.imported || chat.sources?.length}
+						<button type="button" class="fusion-toolbar-button" aria-label="同步原对话" title="同步原对话" disabled={chat.historySync?.status === 'checking'} onclick={() => void load(false, true)}><RefreshCw size={15} /></button>
+					{/if}
 					<a class="fusion-toolbar-button" href={'/schedules?conversation=' + encodeURIComponent(chat.canonicalId || conversationId)} aria-label="为此对话设置定时任务" title="为此对话设置定时任务"><CalendarClock size={15} /></a>
 					<a class="fusion-toolbar-button" href={'/models?conversation=' + encodeURIComponent(chat.canonicalId || conversationId) + '&cwd=' + encodeURIComponent(chat.workspace)} aria-label="在此对话使用扩展模型" title="在此对话使用扩展模型"><Cpu size={15} /></a>
 				{/if}

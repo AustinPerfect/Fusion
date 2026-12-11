@@ -43,11 +43,14 @@ RESOURCES="$CONTENTS/Resources"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Helpers" "$RESOURCES/fusion-hub/src"
 
 ARCHIVE="node-v$NODE_VERSION-darwin-$NODE_ARCH.tar.xz"
-echo "下载并校验 Node.js $NODE_VERSION ($NODE_ARCH)"
-curl -fLSs --retry 2 "https://nodejs.org/dist/v$NODE_VERSION/$ARCHIVE" -o "$BUILD_DIR/$ARCHIVE"
-printf '%s  %s\n' "$NODE_SHA" "$BUILD_DIR/$ARCHIVE" | shasum -a 256 -c -
+NODE_ARCHIVE="${FUSION_NODE_ARCHIVE:-$BUILD_DIR/$ARCHIVE}"
+if [[ -z "${FUSION_NODE_ARCHIVE:-}" ]]; then
+  echo "正在下载 Node.js $NODE_VERSION ($NODE_ARCH)"
+  curl -fLSs --retry 2 "https://nodejs.org/dist/v$NODE_VERSION/$ARCHIVE" -o "$NODE_ARCHIVE"
+fi
+printf '%s  %s\n' "$NODE_SHA" "$NODE_ARCHIVE" | shasum -a 256 -c -
 NODE_DIR="${ARCHIVE%.tar.xz}"
-tar -xJf "$BUILD_DIR/$ARCHIVE" -C "$BUILD_DIR" "$NODE_DIR/bin/node" "$NODE_DIR/LICENSE"
+tar -xJf "$NODE_ARCHIVE" -C "$BUILD_DIR" "$NODE_DIR/bin/node" "$NODE_DIR/LICENSE"
 install -m 755 "$BUILD_DIR/$NODE_DIR/bin/node" "$CONTENTS/Helpers/node"
 install -m 644 "$BUILD_DIR/$NODE_DIR/LICENSE" "$RESOURCES/Node-LICENSE.txt"
 "$CONTENTS/Helpers/node" -e 'require("node:sqlite")'
@@ -55,7 +58,7 @@ install -m 644 "$BUILD_DIR/$NODE_DIR/LICENSE" "$RESOURCES/Node-LICENSE.txt"
 echo "构建 Fusion 界面和原生窗口"
 FUSION_FRONTEND_BUILD="$RESOURCES/frontend" npm --prefix "$ROOT_DIR/xpressclaw/frontend" run build
 xcrun swiftc -O -parse-as-library -target "$ARCH-apple-macos$TARGET_OS" \
-  "$ROOT_DIR/macos/FusionWindow.swift" -o "$CONTENTS/MacOS/FusionWindow"
+  "$ROOT_DIR/macos/FusionWindow.swift" "$ROOT_DIR/macos/FusionBrowser.swift" -o "$CONTENTS/MacOS/FusionWindow"
 install -m 755 "$ROOT_DIR/macos/start-hub.sh" "$RESOURCES/start-hub.sh"
 install -m 644 "$ROOT_DIR"/fusion-hub/src/*.mjs "$RESOURCES/fusion-hub/src"
 install -m 644 "$ROOT_DIR/fusion-hub/package.json" "$RESOURCES/fusion-hub/package.json"

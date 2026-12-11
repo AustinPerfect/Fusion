@@ -3,7 +3,7 @@ import { store, nowIso, uid, WORKER_DEFINITIONS } from './state.mjs';
 import { cancelDelegation, dispatchToWorker, waitForDelegation } from './workers.mjs';
 import { createReview } from './reviews.mjs';
 import { modelSettings, validateWorkerSelection, workerSelection } from './model-options.mjs';
-import { isBackgroundConversation } from './history-import.mjs';
+import { conversationHistoryStatus, isBackgroundConversation } from './history-import.mjs';
 import { canonicalConversation, conversationSources, linksForView, workConversation } from './conversation-links.mjs';
 import { visibleConversationMessage } from './conversation-content.mjs';
 import { getProject, projectFor } from './projects.mjs';
@@ -242,12 +242,13 @@ export function chatSnapshot(id, beforeId = Infinity, beforeSource = id) {
 		id, title: visibleTitle(conversation), trashAt: conversation.trashAt ?? null, protected: protectedConversation(conversation),
 		projectId: project?.id ?? null, projectName: project?.name ?? null,
 		canonicalId: canonicalConversation(id, config), sources, grouped: config.enabled,
+		historySync: conversationHistoryStatus(id, config),
 		imported: source ? { source, label, archived, syncedAt, historyStatus } : null, workspace: room.workspace, lead: room.lead, notes: room.notes,
 		models: leaders.map((leader) => {
 			const cli = WORKER_DEFINITIONS.find((item) => item.id === leader.id)?.cli;
 			return { ...leader, ...workerSelection(leader.id, room.modelSettings), hasSession: Boolean(room.sessions[leader.id]), available: Boolean(cli && fs.existsSync(cli)) };
 		}),
-		messages, hasEarlier: allMessages.length > messages.length,
+		messages, messageCount: allMessages.length, hasEarlier: allMessages.length > messages.length,
 		turns: [...new Set([...turns.filter((turn) => referencedTurns.has(turn.id)), ...room.turns.slice(-12)])]
 			.map(({ clientId, recordedRun, ...turn }) => ({ ...turn, run: publicRun({ ...turn, recordedRun }) })),
 		reviews: [...relevantReviews].map(reviewed),

@@ -18,8 +18,8 @@ import { createReview, followUpReview, getReview, listReviews, ReviewError } fro
 import { listPrompts } from './prompt-library.mjs';
 import { cancelChatTurn, chatModelSettings, chatSnapshot, createChat, listChats, sendChatMessage, setChatTrash, startChatReview, updateChat, ChatError } from './chats.mjs';
 
-import { isBackgroundConversation, isImportedChat, listHistory, refreshCodexConversation, startCodexMirror, startHistoryImport, startProviderMirrors } from './history-import.mjs';
-import { ConversationLinkError, canonicalConversation, conversationSources, initializeConversationLinks, linkSettings, linksForView, updateConversationLinks } from './conversation-links.mjs';
+import { isBackgroundConversation, isImportedChat, listHistory, refreshConversationHistory, startCodexMirror, startHistoryImport, startProviderMirrors } from './history-import.mjs';
+import { ConversationLinkError, canonicalConversation, initializeConversationLinks, linkSettings, linksForView, updateConversationLinks } from './conversation-links.mjs';
 
 import { modelSettings, validateWorkerSelection } from './model-options.mjs';
 import { CanvasError, canvasSnapshot, editCanvas, startCanvasRun, cancelCanvasRun, getCanvasPointers, updateCanvasPointers } from './canvas.mjs';
@@ -618,6 +618,15 @@ const server = http.createServer(async (req, res) => {
 			const [, , operation, turnId] = chatMatch;
 			if (!operation && method === 'GET') {
 				const before = Number(url.searchParams.get('before'));
+				if (!(before > 0)) {
+					const foreground = url.searchParams.get('sync') === '1';
+					const sync = refreshConversationHistory(id, { force: foreground });
+					if (sync && foreground) {
+						let timer;
+						try { await Promise.race([sync, new Promise((resolve) => { timer = setTimeout(resolve, 1_000); })]); }
+						finally { clearTimeout(timer); }
+					}
+				}
 				return sendJson(res, 200, chatSnapshot(id, before > 0 ? before : undefined, url.searchParams.get('beforeSource') || id));
 			}
 			if (!operation && method === 'PATCH') {
@@ -635,7 +644,7 @@ const server = http.createServer(async (req, res) => {
 			if (method === 'POST' && operation === 'turns' && turnId) return sendJson(res, 200, cancelChatTurn(id, decodeURIComponent(turnId)));
 			if (method === 'POST' && operation && !turnId) {
 				const body = await readJsonBody(req);
-				await Promise.all([id, ...conversationSources(id, linksForView())].map(refreshCodexConversation));
+				await refreshConversationHistory(id);
 				const run = operation === 'turns' ? sendChatMessage : startChatReview;
 				return sendJson(res, 202, run(id, body));
 			}

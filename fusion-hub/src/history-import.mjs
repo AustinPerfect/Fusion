@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { conversationId, isBackgroundPrompt } from './history-identity.mjs';
 import { fileURLToPath } from 'node:url';
 import { nowIso, store } from './state.mjs';
-import { canonicalConversation, linksForView, recordWorkOrigins } from './conversation-links.mjs';
+import { canonicalConversation, conversationSources, linksForView, recordWorkOrigins } from './conversation-links.mjs';
 import { stripMemoryCitation, visibleConversationMessage } from './conversation-content.mjs';
 
 const workerFile = fileURLToPath(new URL('./history-sources.mjs', import.meta.url));
@@ -20,7 +20,7 @@ let mirrorJob = null;
 const providerJobs = new Map();
 const mirrorFailures = new Map();
 const refreshing = new Map();
-const lastRefresh = new Map();
+const refreshStatus = new Map();
 
 export const isImportedChat = (id) => /^history-[a-f0-9]{32}$/.test(id);
 
@@ -59,7 +59,9 @@ function messageKey(role, body, attachments) {
 	return createHash('sha256').update(JSON.stringify([role, body.trim(), attachments || 0])).digest('hex');
 }
 
-function mergeMessages(id, source, label, lead, delivered) {
+function mergeMessages(id, source, label, lead, delivered, preserveImported = false) {
+	const matchKey = (role, text, attachments, at) =>
+		messageKey(role, text, attachments) + (preserveImported ? '|' + (at || '') : '');
 	const previous = store.state.conversationMessages[id] ?? [];
 	const imported = new Map();
 	let highest = 0;
@@ -70,7 +72,7 @@ function mergeMessages(id, source, label, lead, delivered) {
 			local.push(message);
 			continue;
 		}
-		const key = messageKey(message.sender_type, visibleConversationMessage(message).content, message.metadata.attachments);
+		const key = matchKey(message.sender_type, visibleConversationMessage(message).content, message.metadata.attachments, message.created_at);
 		const matches = imported.get(key) ?? [];
 		matches.push(message);
 		imported.set(key, matches);
@@ -81,7 +83,7 @@ function mergeMessages(id, source, label, lead, delivered) {
 		const user = message.role === 'user';
 		const sender_type = user ? 'user' : 'agent';
 		const content = user ? message.text : stripMemoryCitation(message.text);
-		const previousMessage = imported.get(messageKey(sender_type, content, message.attachments))?.shift();
+		const previousMessage = imported.get(matchKey(sender_type, content, message.attachments, message.at))?.shift();
 		const created_at = message.at || previousMessage?.created_at || null;
 		while (local[localIndex] && created_at && local[localIndex].created_at < created_at) result.push(local[localIndex++]);
 		result.push({
@@ -93,7 +95,11 @@ function mergeMessages(id, source, label, lead, delivered) {
 			metadata: { imported: true, attachments: message.attachments, ...(message.trace ? { codexTrace: message.trace } : {}) },
 		});
 	}
-	return result.concat(local.slice(localIndex));
+	result.push(...local.slice(localIndex));
+	if (!preserveImported) return result;
+	const deliveredIds = new Set(result.map((message) => message.id));
+	return previous.filter((message) => !deliveredIds.has(message.id)).concat(result)
+		.sort((a, b) => (a.created_at || '').localeCompare(b.created_at || '') || a.id - b.id);
 }
 
 function writeConversation(record) {
@@ -109,10 +115,7 @@ function writeConversation(record) {
 	const { label, lead } = sources[record.source];
 	const created = record.createdAt || record.messages.find((message) => message.at)?.at || record.updatedAt || nowIso();
 	const updated = [record.updatedAt, record.messages.findLast((message) => message.at)?.at, created].filter(Boolean).sort().at(-1);
-	const existingMessages = store.state.conversationMessages[id] || [];
-	const savedImportedCount = record.historyStatus && existingMessages.filter((message) => message.metadata?.imported).length;
-	const messages = savedImportedCount > record.messages.length ? existingMessages
-		: mergeMessages(id, record.source, label, lead, record.messages);
+	const messages = mergeMessages(id, record.source, label, lead, record.messages, Boolean(record.historyStatus));
 	const lastLocal = messages.findLast((message) => !message.metadata?.imported);
 	const lastActivity = lastLocal?.created_at > updated ? lastLocal.created_at : updated;
 	const entry = previous ?? { id, project_id: 'fusion-main', icon: null, created_at: created, participants: [] };
@@ -121,7 +124,7 @@ function writeConversation(record) {
 		imported: { source: record.source, label, archived: record.archived, sourceUpdatedAt: updated,
 			syncedAt: nowIso(), signature: record.signature, sourceVersion: record.sourceVersion, workspace: record.cwd ?? null,
 			...(record.historyStatus ? { historyStatus: record.historyStatus, checkedAt: nowIso() } : {}),
-			...(['codex', 'claude-code'].includes(record.source) ? { nativeThreadId: record.id } : {}) },
+			nativeThreadId: record.id },
 	});
 	if (!previous) store.state.conversations.push(entry);
 	store.state.conversationMessages[id] = messages;
@@ -164,7 +167,7 @@ function runImport(source, { live = false, target = null, fullScan = false } = {
 		status: 'running', source, discovered: 0, imported: 0, updated: 0, existing: 0, empty: 0, unavailable: 0, deferred: 0, background: 0,
 		sourceErrors: [], startedAt: nowIso(),
 	};
-	const known = Object.fromEntries(store.state.conversations.filter((entry) => entry.imported)
+	const known = Object.fromEntries(store.state.conversations.filter((entry) => entry.imported && (!target || entry.id === target))
 		.map((entry) => [entry.id, {
 			signature: entry.imported.signature, updatedAt: entry.imported.sourceUpdatedAt || entry.updated_at,
 			historyStatus: entry.imported.historyStatus, checkedAt: entry.imported.checkedAt,
@@ -259,18 +262,45 @@ export function startProviderMirrors() {
 	setTimeout(poll, 2_500).unref();
 }
 
-export async function refreshCodexConversation(id) {
-	const entry = store.state.conversations.find((conversation) => conversation.id === id);
-	if (entry?.imported?.source !== 'codex') return;
-	if (!refreshing.has(id)) {
-		if (Date.now() - (lastRefresh.get(id) || 0) < 12_000) return;
-		const run = runImport('codex', { live: true, target: id });
-		refreshing.set(id, run.done.finally(() => {
-			refreshing.delete(id);
-			lastRefresh.set(id, Date.now());
-			if (lastRefresh.size > 512) lastRefresh.delete(lastRefresh.keys().next().value);
-		}));
-	}
-	// Keep the imported copy usable when the original has been moved or is unavailable.
-	await refreshing.get(id);
+function importedMembers(id, config) {
+	const canonical = canonicalConversation(id, config);
+	return [...new Set([id, canonical, ...conversationSources(canonical, config)])]
+		.map((member) => store.state.conversations.find((entry) => entry.id === member))
+		.filter((entry) => entry?.imported && !entry.trashAt && Object.hasOwn(sources, entry.imported.source));
+}
+
+function refreshImported(entry, force) {
+	const id = entry.id;
+	if (refreshing.has(id)) return refreshing.get(id);
+	const previous = refreshStatus.get(id);
+	if (!force && previous?.checkedAt && Date.now() - Date.parse(previous.checkedAt) < 12_000) return null;
+
+	refreshStatus.set(id, { status: 'checking', checkedAt: previous?.checkedAt ?? null });
+	const run = runImport(entry.imported.source, { live: true, target: id });
+	const completion = run.done.then((stats) => {
+		const current = stats.status === 'completed' && stats.discovered > 0 && !stats.unavailable && !stats.empty;
+		refreshStatus.delete(id);
+		refreshStatus.set(id, { status: current ? 'current' : 'unavailable', checkedAt: nowIso() });
+		if (refreshStatus.size > 512) {
+			const evict = [...refreshStatus.keys()].find((key) => !refreshing.has(key));
+			if (evict) refreshStatus.delete(evict);
+		}
+		refreshing.delete(id);
+		store.bumpRevision('conversations');
+	});
+	refreshing.set(id, completion);
+	return completion;
+}
+
+export function refreshConversationHistory(id, { force = false } = {}) {
+	const checks = importedMembers(id, linksForView()).map((entry) => refreshImported(entry, force)).filter(Boolean);
+	return checks.length ? Promise.all(checks) : null;
+}
+
+export function conversationHistoryStatus(id, config) {
+	const progress = importedMembers(id, config).map((entry) => refreshStatus.get(entry.id)).filter(Boolean);
+	if (!progress.length) return null;
+	const status = progress.some((item) => item.status === 'checking') ? 'checking'
+		: progress.some((item) => item.status === 'unavailable') ? 'unavailable' : 'current';
+	return { status, checkedAt: progress.map((item) => item.checkedAt).filter(Boolean).sort().at(-1) || null };
 }

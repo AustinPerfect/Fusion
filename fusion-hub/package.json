@@ -1,6 +1,6 @@
 {
   "name": "fusion-hub",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "type": "module",
   "description": "Local multi-agent orchestration hub & Codex MCP server for Antigravity, Codex (gpt-6.2-sol high), and Doubao CLI (DeepSeek V4.1 Flash)",

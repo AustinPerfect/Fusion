@@ -248,20 +248,26 @@ async function rolloutHeader(file) {
 
 function codexFiles() {
 	const byId = new Map();
+	const byLogicalId = new Map();
 	const byPath = new Map();
 	for (const folder of ['sessions', 'archived_sessions']) {
 		const dir = path.join(codexRoot, folder);
 		if (!fs.existsSync(dir)) continue;
 		for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
-			const matched = /^rollout-.+-([a-f0-9-]{36})\.jsonl(?:\.zst)?$/i.exec(entry.name);
-			if (!entry.isFile() || !matched) continue;
+			const matched = /^rollout-.+-([a-f0-9-]{36})(?:_([a-f0-9-]{36}))?\.jsonl(?:\.zst)?$/i.exec(entry.name);
+			if (!entry.isFile() || !matched || !sessionPattern.test(matched[1]) || (matched[2] && !sessionPattern.test(matched[2]))) continue;
+			const [logicalId, segmentId = logicalId] = matched.slice(1);
 			const file = path.join(entry.parentPath, entry.name);
-			if (!byId.has(matched[1]) || !file.endsWith('.zst')) byId.set(matched[1], file);
 			const original = file.replace(/\.zst$/, '');
+			if (!byId.has(segmentId) || !file.endsWith('.zst')) byId.set(segmentId, file);
 			if (!byPath.has(original) || !file.endsWith('.zst')) byPath.set(original, file);
+			const existing = byLogicalId.get(logicalId);
+			const existingName = existing && path.basename(existing).replace(/\.zst$/, '');
+			const name = entry.name.replace(/\.zst$/, '');
+			if (!existingName || name > existingName || (name === existingName && !file.endsWith('.zst'))) byLogicalId.set(logicalId, file);
 		}
 	}
-	return { byId, byPath };
+	return { byId, byLogicalId, byPath };
 }
 
 async function openCodexReader() {
@@ -281,7 +287,7 @@ async function codexCandidates({ live, target }) {
 	if (!fs.existsSync(codexRoot)) return { candidates: [], reader: null };
 	const database = fs.readdirSync(codexRoot).filter((name) => /^state_\d+\.sqlite$/.test(name))
 		.sort((a, b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]))[0];
-	const { byId: files, byPath } = codexFiles();
+	const { byId: files, byLogicalId, byPath } = codexFiles();
 	const indexedPaths = new Set();
 	const candidates = new Map();
 	const indexed = new Set();
@@ -295,7 +301,7 @@ async function codexCandidates({ live, target }) {
 					if (target && conversationId('codex', row.id) !== target) continue;
 					candidates.set(row.id, {
 						sourceKind: row.source, catalogued: true,
-						id: row.id, file: byPath.get(row.rollout_path?.replace(/\.zst$/, '')) || files.get(row.id), title: row.title, cwd: row.cwd,
+						id: row.id, file: byPath.get(row.rollout_path?.replace(/\.zst$/, '')) || byLogicalId.get(row.id), title: row.title, cwd: row.cwd,
 						createdAt: row.created_at, updatedAt: row.updated_at, archived: !!row.archived,
 					});
 				}
@@ -312,7 +318,7 @@ async function codexCandidates({ live, target }) {
 			} catch {}
 		}
 	}
-	for (const [id, file] of files) {
+	for (const [id, file] of byLogicalId) {
 		if (indexed.has(id) || indexedPaths.has(file.replace(/\.zst$/, ''))) continue;
 		if (target && conversationId('codex', id) !== target) continue;
 		try {
@@ -341,7 +347,7 @@ async function codexCandidates({ live, target }) {
 					for (const t of page.data ?? []) {
 						if (!sessionPattern.test(t.id)) continue;
 						candidates.set(t.id, {
-							id: t.id, catalogued: true, sourceKind: candidates.get(t.id)?.sourceKind, file: byPath.get(t.path?.replace(/\.zst$/, '')) || candidates.get(t.id)?.file || files.get(t.id), title: t.name || candidates.get(t.id)?.title || t.preview, cwd: t.cwd,
+							id: t.id, catalogued: true, sourceKind: candidates.get(t.id)?.sourceKind, file: byPath.get(t.path?.replace(/\.zst$/, '')) || candidates.get(t.id)?.file || byLogicalId.get(t.id), title: t.name || candidates.get(t.id)?.title || t.preview, cwd: t.cwd,
 							createdAt: t.createdAt, updatedAt: t.updatedAt, archived,
 						});
 					}
@@ -417,7 +423,7 @@ function agyDiskIndex(folder) {
 	return { records, files };
 }
 
-async function importAgy(folder, publish, known, hidden, live) {
+async function importAgy(folder, publish, known, hidden, live, target) {
 	const disk = agyDiskIndex(folder);
 	if (!fs.existsSync(path.join(geminiRoot, folder)) || !fs.existsSync(agyBinary)) return;
 	const source = folder === 'antigravity' ? 'antigravity-desktop' : 'antigravity-cli';
@@ -438,9 +444,11 @@ async function importAgy(folder, publish, known, hidden, live) {
 		return !hidden.has(id) && previous?.signature !== versioned(record).signature
 			&& (!live || !previous || previous.signature || Date.parse(previous.updatedAt || '') < versioned(record).updated);
 	};
-	const diskIds = [...new Set([...disk.files, ...disk.records.keys()])].filter((id) => !disk.records.get(id)?.child);
-	if (live && !diskIds.some((id) => pending(disk.records.get(id) || { id }))) {
+	const diskIds = [...new Set([...disk.files, ...disk.records.keys()])]
+		.filter((id) => !disk.records.get(id)?.child && (!target || conversationId(source, id) === target));
+	if (live && (!target || diskIds.length) && !diskIds.some((id) => pending(disk.records.get(id) || { id }))) {
 		await publish({ type: 'discovered', count: diskIds.length });
+		if (target && diskIds.length) await publish({ type: 'existing' });
 		return;
 	}
 	let replay = [];
@@ -461,10 +469,11 @@ async function importAgy(folder, publish, known, hidden, live) {
 		const candidates = new Map(diskIds.map((id) => [id, disk.records.get(id) || { id }]));
 		let cursor;
 		const seen = new Set();
-		while (!live) {
+		while (!live || (target && !candidates.size)) {
 			const page = await reader.call('session/list', cursor ? { cursor } : {});
 			for (const item of page.sessions ?? []) {
-				if (!sessionPattern.test(item.sessionId) || disk.records.get(item.sessionId)?.child) continue;
+				if (!sessionPattern.test(item.sessionId) || disk.records.get(item.sessionId)?.child
+					|| (target && conversationId(source, item.sessionId) !== target)) continue;
 				candidates.set(item.sessionId, {
 					id: item.sessionId, title: item.title || disk.records.get(item.sessionId)?.title,
 					cwd: item.cwd || disk.records.get(item.sessionId)?.cwd,
@@ -499,15 +508,16 @@ async function importAgy(folder, publish, known, hidden, live) {
 	} finally { reader.close(); }
 }
 
-async function importDoubao(publish, known, hidden, live, fullScan) {
+async function importDoubao(publish, known, hidden, live, fullScan, target) {
 	if (!fs.existsSync(doubaoBinary)) return;
-	const args = ['--list', ...(live && !fullScan ? ['--limit', '50'] : ['--all']), '--json'];
+	const args = ['--list', ...(live && !fullScan && !target ? ['--limit', '50'] : ['--all']), '--json'];
 	const response = JSON.parse((await runCli(doubaoBinary, args, { timeout: 35_000, maxBuffer: 16 * 1024 * 1024 })).stdout);
 	const sessions = response.result?.sessions;
 	if (response.is_error || !Array.isArray(sessions)) throw new Error('豆包会话目录不可用。');
-	await publish({ type: 'discovered', count: sessions.length });
+	const selected = target ? sessions.filter((row) => typeof row.session_id === 'string' && conversationId('doubao', row.session_id) === target) : sessions;
+	await publish({ type: 'discovered', count: selected.length });
 	const candidates = [];
-	for (const row of sessions) {
+	for (const row of selected) {
 		if (typeof row.session_id !== 'string' || !/^[\w-]{1,128}$/.test(row.session_id)) continue;
 		const key = conversationId('doubao', row.session_id);
 		const signature = createHash('sha256').update(JSON.stringify([row.title, row.updated_at])).digest('hex');
@@ -581,7 +591,9 @@ async function run(source, publish, options) {
 				const records = candidates.map((record) => {
 					const stat = record.file ? fs.statSync(record.file, { throwIfNoEntry: false }) : null;
 					const updated = Math.max(Date.parse(timestamp(record.updatedAt) ?? '') || 0, stat?.mtimeMs || 0);
-					const signature = createHash('sha256').update(JSON.stringify([record.title, record.archived, stat?.size, stat?.mtimeMs, record.updatedAt])).digest('hex');
+					const fingerprint = [record.title, record.archived, stat?.size, stat?.mtimeMs, record.updatedAt];
+					if (record.file && /_[a-f0-9-]{36}\.jsonl(?:\.zst)?$/i.test(record.file)) fingerprint.push(path.basename(record.file).replace(/\.zst$/, ''));
+					const signature = createHash('sha256').update(JSON.stringify(fingerprint)).digest('hex');
 					return { ...record, file: stat ? record.file : null, signature, updated };
 				}).sort((a, b) => b.updated - a.updated);
 				let reads = 0, deferred = 0;
@@ -612,9 +624,10 @@ async function run(source, publish, options) {
 			} finally { reader?.close(); }
 		} catch { await publish({ type: 'source-error', source: 'codex' }); }
 	}
-	if (source === 'all' || source === 'antigravity') {
-		for (const folder of ['antigravity', 'antigravity-cli']) {
-			try { await importAgy(folder, publish, known, hidden, live); }
+	if (['all', 'antigravity', 'antigravity-desktop', 'antigravity-cli'].includes(source)) {
+		const folders = source === 'antigravity-desktop' ? ['antigravity'] : source === 'antigravity-cli' ? ['antigravity-cli'] : ['antigravity', 'antigravity-cli'];
+		for (const folder of folders) {
+			try { await importAgy(folder, publish, known, hidden, live, target); }
 			catch { await publish({ type: 'source-error', source: folder === 'antigravity' ? 'antigravity-desktop' : folder }); }
 		}
 	}
@@ -623,7 +636,7 @@ async function run(source, publish, options) {
 		catch { await publish({ type: 'source-error', source: 'claude-code' }); }
 	}
 	if (source === 'all' || source === 'doubao') {
-		try { await importDoubao(publish, known, hidden, live, fullScan); }
+		try { await importDoubao(publish, known, hidden, live, fullScan, target); }
 		catch { await publish({ type: 'source-error', source: 'doubao' }); }
 	}
 }

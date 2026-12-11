@@ -13,7 +13,7 @@ Fusion 是本机多模型协作工作台。它把 Codex、Antigravity 和豆包 
 
 Earth → Mars → **Jupiter** → Saturn
 
-当前版本为 **Jupiter（0.6.0）**。[下载与更新说明](https://github.com/AustinPerfect/Fusion/releases/tag/jupiter)
+当前版本为 **Jupiter（0.6.1）**。[下载与更新说明](https://github.com/AustinPerfect/Fusion/releases/tag/jupiter-0.6.1)
 
 ## macOS 安装包
 
@@ -104,6 +104,10 @@ open "Fusion 主控制面板.app"
 - **终端找不到 Node.js，或无法加载 `node:sqlite`**。先检查 `node --version`，将当前终端切换到 Node.js 22.15 或更高版本。
 - **节点显示不可用**。在当前终端确认相应 CLI 的路径和登录状态，重启 Fusion 后到控制面板查看该节点。
 
+### 内置浏览器
+
+macOS 应用窗口顶部可以切换「工作台」和「浏览器」。按 `⌘L` 输入网址，支持前进、后退、刷新和用系统浏览器打开。网页使用独立的会话，切回工作台时原对话会保留。
+
 ## 本机数据与项目同步
 
 Fusion 默认把状态和项目索引保存在 `~/.fusion-hub/`。用 `FUSION_DATA_DIR` 可以指定其他数据目录。用 `FUSION_WORKSPACE` 可以指定默认工作目录，默认是启动脚本所在的源码目录。
@@ -138,7 +142,7 @@ FUSION_MODEL_CATALOG=off FUSION_CODEX_SYNC=off FUSION_PROVIDER_SYNC=off ./start-
 
 ## 自动同步对话
 
-Fusion 扫描 Codex、Claude Code、Antigravity 和豆包 CLI 可读取的本机历史，按原始会话 ID 增量导入。「对话历史」显示来源与后台进度。仍在补录的历史会分批处理。Codex 的分支历史按原生日志引用拼接；只有会话索引可读时，保留原会话入口并标记消息状态。子代理活动留在原会话，云端独有的会话需要原客户端提供可读记录。
+Fusion 扫描 Codex、Claude Code、Antigravity 和豆包 CLI 可读取的本机历史，按原始会话 ID 增量导入。「对话历史」显示来源与后台进度。打开一个对话时会优先检查该对话及已关联的原始记录；来源较慢时先显示本机已有消息，完成后自动更新。仍在补录的历史会分批处理。Codex 的分支历史按原生日志引用拼接；只有会话索引可读时，保留原会话入口并标记消息状态。子代理活动留在原会话，云端独有的会话需要原客户端提供可读记录。
 
 ## 插件互通
 
