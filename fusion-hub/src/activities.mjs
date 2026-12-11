@@ -70,8 +70,22 @@ function wrapperCalls(code) {
 }
 
 function wrapperCommand(code) {
-	const pattern = /\bexec_command\s*\(\s*\{[\s\S]{0,120}?\bcmd\s*:\s*(["'`])((?:\\[\s\S]|(?!\1)[\s\S]){1,1100})\1/g;
-	return strings([...code.matchAll(pattern)].map((match) => match[2].replace(/\\n/g, '\n')));
+	const prefix = /\bexec_command\s*\(\s*\{[\s\S]{0,120}?\bcmd\s*:\s*(["'`])/g;
+	const commands = [];
+	for (const match of code.matchAll(prefix)) {
+		const start = match.index + match[0].length;
+		const quote = match[1];
+		const end = Math.min(code.length - 1, start + 1100);
+		for (let i = start; i <= end; i += 1) {
+			if (code[i] === '\\') {
+				i += 1;
+			} else if (code[i] === quote) {
+				commands.push(code.slice(start, i).replace(/\\n/g, '\n'));
+				break;
+			}
+		}
+	}
+	return strings(commands);
 }
 
 export function describeActivity({ name, server, type, args, command, files, action }) {
