@@ -6,7 +6,8 @@ import {
 	type UsageWindow,
 } from '$lib/api';
 
-const POLL_INTERVAL_MS = 5 * 60_000;
+const POLL_INTERVAL_MS = 60_000;
+const LEAD_PREF = 'fusion.quota.pickLead';
 const PREFS_STORAGE_KEY = 'xpressclaw.usage.preferences.v1';
 
 export type UsageDisplayMode = 'used' | 'remaining';
@@ -147,6 +148,21 @@ class UsageStore {
 	private listening = false;
 	private inFlight: Promise<void> | null = null;
 
+	smartDetection = $state(false);
+
+	setSmartDetection(value: boolean) {
+		this.smartDetection = value;
+		try { localStorage.setItem(LEAD_PREF, value ? '1' : '0'); } catch { /* Session only. */ }
+	}
+
+	get routing() {
+		const data = this.snapshot;
+		if (this.error || !data || this.now - Date.parse(data.fetched_at) > 90_000) return null;
+		const elapsed = (iso?: string | null) => !!iso && Date.parse(iso) > Date.parse(data.fetched_at) && Date.parse(iso) <= this.now;
+		if (data.accounts.some(a => a.windows.some(w => elapsed(w.resets_at)) || a.balances.some(b => elapsed(b.expires_at)))) return null;
+		return data.routing ?? null;
+	}
+
 	get accounts(): UsageAccountReport[] {
 		return this.snapshot?.accounts ?? [];
 	}
@@ -173,6 +189,7 @@ class UsageStore {
 
 	subscribe(): () => void {
 		if (!this.prefsLoaded) {
+			try { this.smartDetection = localStorage.getItem(LEAD_PREF) === '1'; } catch { /* Keep manual selection. */ }
 			const prefs = loadPreferences();
 			this.displayMode = prefs.displayMode;
 			this.pinnedIds = prefs.pinnedIds;
@@ -264,7 +281,8 @@ class UsageStore {
 			this.timer = setInterval(() => void this.refresh(false), POLL_INTERVAL_MS);
 			this.clockTimer = setInterval(() => {
 				this.now = Date.now();
-			}, 30_000);
+				if (this.snapshot?.routing && !this.routing && !this.error) void this.refresh();
+			}, 15_000);
 		}
 	};
 

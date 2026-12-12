@@ -74,7 +74,7 @@
 	async function loadList(signal?: AbortSignal) {
 		try {
 			const data = await request<{ reviews: ReviewSummary[] }>('/api/fusion/reviews', { signal });
-			if (!Array.isArray(data.reviews)) throw new Error('当前服务尚未加载独立复核功能。');
+			if (!Array.isArray(data.reviews)) throw new Error('当前服务尚未加载双模型核对功能。');
 			if (signal?.aborted) return;
 			reviews = data.reviews;
 			selectedId ??= initialReviewId || reviews[0]?.id || null;
@@ -138,7 +138,7 @@
 				method: 'POST', headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ prompt, title, workspace: workspace || undefined }),
 			});
-			if (!created.id) throw new Error('当前服务尚未加载独立复核功能。');
+			if (!created.id) throw new Error('当前服务尚未加载双模型核对功能。');
 			selectReview(created.id);
 			detail = created;
 			prompt = '';
@@ -208,11 +208,11 @@
 	{/if}
 {/snippet}
 
-<section class="p-4 sm:p-5" aria-label="独立复核">
+<section class="p-4 sm:p-5" aria-label="双模型核对">
 	<div class="flex flex-wrap items-start justify-between gap-3">
 		<div>
-			<h3 class="text-base font-semibold">独立复核</h3>
-			<p class="mt-1 text-xs text-muted-foreground">Antigravity 和 DeepSeek 分别复核，Codex 汇总建议、分歧和依据。</p>
+			<h3 class="text-base font-semibold">双模型核对</h3>
+			<p class="mt-1 text-xs text-muted-foreground">Antigravity 和 DeepSeek 各自检查同一个问题，Codex 汇总建议、分歧和依据。</p>
 		</div>
 		<button type="button" class="rounded-md bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground" aria-expanded={formOpen}
 			onclick={() => { formOpen = !formOpen; submitError = ''; }}>{formOpen ? '收起表单' : '发起复核'}</button>
@@ -227,7 +227,7 @@
 				class="w-full rounded-md border border-border bg-background p-2 text-sm" placeholder="写明要判断的问题、文件路径或验收条件"></textarea>
 			{#if workspace}<p class="break-all text-xs text-muted-foreground">工作目录 {workspace}</p>{/if}
 			<button type="submit" disabled={starting || !prompt.trim()} class="rounded-md bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground disabled:opacity-50">
-				{starting ? '正在启动…' : '开始独立复核'}
+				{starting ? '正在启动…' : '开始双模型核对'}
 			</button>
 		</form>
 	{/if}

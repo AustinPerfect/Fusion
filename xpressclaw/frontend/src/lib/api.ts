@@ -530,6 +530,9 @@ export interface UsageWindow {
 }
 
 export interface UsageBalance {
+	unlimited?: boolean;
+	has_credits?: boolean | null;
+	expires_at?: string | null;
 	id: string;
 	label: string;
 	used?: number | null;
@@ -589,7 +592,17 @@ export interface DeferredAutomationSummary {
 	reason: string;
 }
 
+export type QuotaLevel = 'empty' | 'low' | 'unknown' | 'ok';
+
 export interface UsageSnapshot {
+	routing?: {
+		gpt: QuotaLevel | 'credits';
+		gpt_allowance?: QuotaLevel;
+		gemini: QuotaLevel;
+		prefer: 'codex-worker' | 'antigravity' | null;
+		may_spend_credits: boolean;
+		advice: string;
+	};
 	fetched_at: string;
 	accounts: UsageAccountReport[];
 	deferred_automations: DeferredAutomationSummary[];

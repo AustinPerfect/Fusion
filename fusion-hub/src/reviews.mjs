@@ -1,3 +1,4 @@
+import { reportMetadata } from './conversation-work.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { nowIso, store, uid } from './state.mjs';
@@ -63,7 +64,7 @@ export function listReviews() {
 export function createReview(body, { conversationId = null, clientId = null, context = '' } = {}) {
 	const prompt = validText(body?.prompt, '复核问题', 8_000);
 	const title = validText(body?.title, '任务标题', 100, true) || prompt.split(/\r?\n/)[0].slice(0, 64);
-	const workspace = validateWorkspace(body?.workspace ?? store.state.workspace);
+	const workspace = validateWorkspace(body?.workspace ?? store.state.chatRooms[conversationId]?.workspace ?? store.state.workspace);
 	const trigger = body?.trigger ?? 'manual';
 	if (trigger !== 'manual' && trigger !== 'auto') throw new ReviewError(400, '请选择有效的复核触发方式。');
 	if (trigger === 'auto' && !store.state.autoReviewEnabled) throw new ReviewError(409, '当前仅允许手动发起独立复核。');
@@ -74,7 +75,7 @@ export function createReview(body, { conversationId = null, clientId = null, con
 	const review = { id: uid('review'), title, prompt, workspace, trigger, selectionReason, createdAt: nowIso(), updatedAt: nowIso(), rounds: [round],
 		...(conversationId ? { conversationId, clientId, context } : {}) };
 	store.state.reviews.unshift(review);
-	recordReviewRequest(review, prompt);
+	if (clientId) recordReviewRequest(review, prompt);
 	publish(review);
 	void runRound(review, round);
 	return review;
@@ -139,6 +140,15 @@ async function runAttempt(review, attempt, title, prompt) {
 		attempt.status = 'failed';
 		attempt.error = error.message;
 	} finally {
+		if (review.conversationId && attempt.worker !== SYNTHESIZER) {
+			const job = store.state.delegations.find((entry) => entry.id === attempt.delegationId);
+			store.addConversationMessage({
+				conversationId: review.conversationId, senderId: attempt.worker, senderName: store.getWorkerTitle(attempt.worker),
+				content: attempt.output || attempt.error || '未返回结论', linkedTaskId: attempt.delegationId,
+				messageType: attempt.status === 'completed' ? 'response' : 'error',
+				metadata: { model: attempt.model, reviewId: review.id, ...(job ? reportMetadata(job) : {}) },
+			});
+		}
 		publish(review);
 	}
 }
@@ -218,9 +228,9 @@ async function runRound(review, round, source) {
 		if (review.conversationId) {
 			const summary = round.conclusion?.recommendation.text || round.synthesis?.output || round.error || '复核结束。';
 			store.addConversationMessage({
-				conversationId: review.conversationId, senderId: 'codex-worker', senderName: '独立复核',
+				conversationId: review.conversationId, senderId: round.synthesis ? 'codex-worker' : 'fusion-hub', senderName: round.synthesis ? 'Codex 汇总' : '双模型核对',
 				content: summary, messageType: round.status === 'completed' ? 'response' : 'error',
-				metadata: { reviewId: review.id },
+				metadata: { reviewId: review.id, model: round.synthesis?.model }, linkedTaskId: round.synthesis?.delegationId,
 			});
 		}
 		publish(review);

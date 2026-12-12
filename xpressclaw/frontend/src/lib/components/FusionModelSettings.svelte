@@ -4,7 +4,10 @@
 	type Selection = { model: string; effort: string | null };
 	type Node = { worker: string; name: string; selected: Selection; choices: Choice[]; catalogStale: boolean };
 
-	let { conversationId, inline = false }: { conversationId?: string; inline?: boolean } = $props();
+	let { conversationId, inline = false, initial, onSelection, disabled = false }: {
+		conversationId?: string; inline?: boolean; initial?: Record<string, Selection>; disabled?: boolean;
+		onSelection?: (worker: string, value: Selection) => void;
+	} = $props();
 	let nodes = $state<Node[]>([]);
 	let drafts = $state<Record<string, Selection>>({});
 	let loading = $state(false);
@@ -12,10 +15,20 @@
 	let error = $state('');
 	let notice = $state('');
 	let path = $derived(conversationId ? '/api/fusion/chats/' + encodeURIComponent(conversationId) : '/api/fusion/model-settings');
-	const effortNames: Record<string, string> = { low: '低 · low', medium: '中 · medium', high: '高 · high', xhigh: '极高 · xhigh', max: '最大 · max' };
+	const effortNames: Record<string, string> = {
+		auto: '自动 · 由主控按需分配',
+		low: '低 · low',
+		medium: '中 · medium',
+		high: '高 · high',
+		xhigh: '极高 · xhigh',
+		max: '最大 · max',
+		ultra: '极致 · ultra',
+		persistent: '持续 · persistent',
+	};
 	const tips: Record<string, string> = {
-		antigravity: '常用中或高，所选模型后缀对应推理档位。',
-		'deepseek-v4-1-flash': '常用中或高，特别复杂时可用极高。',
+		'codex-worker': '支持 low / medium / high / xhigh / max / ultra / 持续（依模型而定），选「自动」由主控按任务难度分配。',
+		antigravity: '常用中或高，所选模型后缀对应推理档位，也可由主控自动选型。',
+		'deepseek-v4-1-flash': '常用中或高，特别复杂时可用极高或最大，选「自动」由主控按需分配。',
 	};
 
 	async function load() {
@@ -25,7 +38,7 @@
 			const response = await fetch(path + (conversationId ? '/models' : ''), { cache: 'no-store' });
 			const result = await response.json();
 			if (!response.ok || !Array.isArray(result)) throw new Error(result.error || '无法读取模型目录。');
-			nodes = result;
+			nodes = result.map((node: Node) => ({ ...node, selected: initial?.[node.worker] ?? node.selected }));
 			drafts = Object.fromEntries(nodes.map((node) => [node.worker, { ...node.selected }]));
 		} catch (caught) {
 			error = (caught as Error).message;
@@ -45,6 +58,12 @@
 		notice = '';
 		try {
 			const draft = { worker: node.worker, ...drafts[node.worker] };
+			if (conversationId === 'new') {
+				node.selected = { ...drafts[node.worker] };
+				onSelection?.(node.worker, node.selected);
+				notice = node.name + ' 的设置仅用于这条对话。';
+				return;
+			}
 			const response = await fetch(path, {
 				method: 'PATCH', headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(conversationId ? { workerModel: draft } : draft),
@@ -52,6 +71,7 @@
 			const result = await response.json();
 			if (!response.ok) throw new Error(result.error || '无法保存模型。');
 			node.selected = { ...drafts[node.worker] };
+			onSelection?.(node.worker, node.selected);
 			notice = node.name + ' 的设置已保存，下次执行生效。';
 		} catch (caught) {
 			error = (caught as Error).message;
@@ -66,7 +86,7 @@
 		{#each nodes as node (node.worker)}
 			{@const selected = drafts[node.worker]}
 			{@const choice = node.choices.find((item) => item.id === selected.model)}
-			<fieldset class="rounded-md border border-border px-2 py-1.5 text-xs">
+			<fieldset {disabled} class="rounded-md border border-border px-2 py-1.5 text-xs">
 				<legend class="px-1 font-medium">{node.name}</legend>
 				<div class="flex flex-wrap items-end gap-2">
 					<label class="flex min-w-0 grow basis-36 flex-col gap-1">
@@ -83,10 +103,11 @@
 					{#if choice?.efforts.length}
 						<label class="flex flex-col gap-1">
 							<span class="text-muted-foreground">推理档位</span>
-							<select aria-label={node.name + ' 推理档位'} value={selected.effort ?? ''}
-								disabled={!!saving || choice.efforts.length === 1}
+							<select aria-label={node.name + ' 推理档位'} value={selected.effort ?? 'auto'}
+								disabled={!!saving || (choice.efforts.length === 1 && node.worker === 'antigravity')}
 								onchange={(event) => (selected.effort = event.currentTarget.value)}
 								class="rounded border border-border bg-background px-1.5 py-1">
+								{#if node.worker !== 'antigravity'}<option value="auto">{effortNames.auto}</option>{/if}
 								{#each choice.efforts as effort (effort)}<option value={effort}>{effortNames[effort] ?? effort}</option>{/each}
 							</select>
 						</label>

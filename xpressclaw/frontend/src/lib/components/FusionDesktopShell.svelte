@@ -8,20 +8,20 @@
 	import { getThemePreference, setThemePreference, type ThemePreference } from '$lib/theme';
 	import { subscribeLiveUpdates } from '$lib/liveUpdates';
 	import '$lib/fusion-desktop.css';
+	import FusionQuota from './FusionQuota.svelte';
 
 	type Session = { id: string; title: string; updatedAt: string; source: string | null; projectId: string | null; projectName: string | null };
 	let { children }: { children: Snippet } = $props();
 	const routes = [
-		{ href: '/workbench', label: 'Codex 工作台', icon: Terminal },
 		{ href: '/projects', label: '项目', icon: FolderOpen },
-		{ href: '/dashboard', label: '控制面板', icon: Activity },
+		{ href: '/plugins', label: '插件', icon: Puzzle },
 		{ href: '/history', label: '对话历史', icon: Archive },
 		{ href: '/schedules', label: '定时任务', icon: CalendarClock },
 	];
 	const tools = [
+		{ href: '/dashboard', label: '控制面板', icon: Activity },
 		{ href: '/models', label: '扩展模型', icon: Cpu },
-		{ href: '/plugins', label: '插件互通', icon: Puzzle },
-		{ href: '/?compose=1', label: '快捷派发', icon: Waypoints },
+		{ href: '/workbench', label: 'Codex 工作台', icon: Terminal },
 		{ href: '/tasks', label: '任务记录', icon: ListTodo },
 		{ href: '/workflows', label: '工作流', icon: Waypoints },
 	];
@@ -32,7 +32,7 @@
 	let sessionLimit = $state(28), moreSessions = $state(false);
 	let query = $state('');
 	let loading = $state(true);
-	let connected = $state(false);
+	let connected = $state(false), release = $state('');
 	let sidebar = $state(false);
 	let narrow = $state(false);
 	let appearance = $state<ThemePreference>('system');
@@ -73,6 +73,9 @@
 	}
 
 	onMount(() => {
+		void fetch('/api/health', { cache: 'no-store' }).then(r => r.json()).then(info => {
+			if (info.release && info.version) release = info.release + ' ' + info.version;
+		}).catch(() => {});
 		appearance = getThemePreference();
 		const media = matchMedia('(max-width: 799px)');
 		function adapt() {
@@ -198,6 +201,7 @@
 				</nav>
 			</div>
 			<div class="fusion-sidebar-footer">
+				<FusionQuota sidebar />
 				<details>
 					<summary class="fusion-nav-item"><Settings2 size={16} strokeWidth={1.75} /><span>工作区工具</span><ChevronDown size={13} class="ml-auto" /></summary>
 					<nav class="fusion-tool-links" aria-label="工作区工具">
@@ -205,11 +209,10 @@
 							<a class="fusion-nav-item" href={tool.href} onclick={navigate}><tool.icon size={14} strokeWidth={1.75} />{tool.label}</a>
 						{/each}
 						<a class="fusion-nav-item" href="/history?view=trash" onclick={navigate}><Archive size={14} strokeWidth={1.75} />已移除对话</a>
-						<a class="fusion-nav-item" href={activePath + '?layout=workspace'}><PanelLeft size={14} strokeWidth={1.75} />协作工作区</a>
 					</nav>
 				</details>
 				<div class="fusion-connection">
-					<span><i class:online={connected}></i>{connected ? '本机已连接' : '连接中'}</span>
+					<span title={connected ? '本机已连接' : '正在连接本机'}><i class:online={connected}></i>{connected ? release || '本机已连接' : '连接中'}</span>
 					<div class="fusion-footer-actions">
 						<a class="fusion-icon-button" href="/settings" aria-label="设置" title="设置" onclick={navigate}><Settings2 size={15} /></a>
 						<button type="button" class="fusion-icon-button" onclick={cycleTheme} aria-label={'外观 · ' + themeNames[appearance]} title={'外观 · ' + themeNames[appearance]}>

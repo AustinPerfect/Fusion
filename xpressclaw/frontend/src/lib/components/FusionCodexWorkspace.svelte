@@ -14,10 +14,11 @@
 	type Workspace = { cwd: string; root: string; head: string | null; branch: string | null; files: Change[]; worktrees: Worktree[]; branches: Branch[]; worktreePath?: string };
 	type Diff = { diff: string; truncated: boolean };
 
-	let { cwd, revision, onSelectWorkspace }: {
+	let { cwd, revision, onSelectWorkspace, onDraft }: {
 		cwd: string;
 		revision?: number | string;
 		onSelectWorkspace?: (path: string) => void;
+		onDraft?: (text: string) => void;
 	} = $props();
 
 	const endpoint = '/api/fusion/codex/workspace';
@@ -215,6 +216,12 @@
 			<button type="button" class={controlClass + (staged ? ' border-primary text-primary' : '')} aria-pressed={staged} onclick={() => selectTab(true)}>
 				已暂存 <span class="text-muted-foreground">{stagedFiles.length}</span>
 			</button>
+			{#if onDraft && files.length}
+				<button type="button" class={controlClass} disabled={loading || !!action} title="将检查要求填入当前对话，确认后发送"
+					onclick={() => onDraft?.('请只读检查当前仓库' + (staged ? '已暂存' : '未暂存') + '的改动' +
+						(selected ? '，只检查文件 ' + JSON.stringify(selected) : '') +
+						'。优先报告会导致功能错误、数据丢失或回归的问题，注明文件和行号，给出验证步骤。没有发现问题也请说明还未验证的部分。')}>起草检查请求</button>
+			{/if}
 		</nav>
 
 		{#if files.length}

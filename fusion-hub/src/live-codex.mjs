@@ -1,7 +1,9 @@
 import { conversationId } from './history-identity.mjs';
 import { store } from './state.mjs';
+import { isToolItem, itemActivity, upsertActivity } from './activities.mjs';
 
 const records = new Map();
+const nativeRecords = new Map();
 const nativeId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const pendingStatuses = new Set(['requested', 'running']);
 const timeout = 6 * 60_000;
@@ -54,9 +56,46 @@ export function completeCodexActivity(trace) {
 	signalCodexActivity(trace);
 }
 
+export function observeNativeCodexActivity(method, params) {
+	const id = params.threadId;
+	if (!nativeId.test(id ?? '')) return;
+	const roomId = conversationId('codex', id);
+	const turnId = params.turnId ?? params.turn?.id;
+	if (method === 'turn/started' && turnId) {
+		nativeRecords.set(roomId, { roomId, turnId, model: params.model || 'Codex', activities: [], requests: 1 });
+		signalCodexActivity(nativeRecords.get(roomId));
+		return;
+	}
+	const trace = nativeRecords.get(roomId);
+	if (!trace || trace.turnId !== turnId) return;
+	if (method === 'turn/completed') {
+		nativeRecords.delete(roomId);
+		signalCodexActivity(trace);
+	} else if (['item/started', 'item/completed'].includes(method) && params.item?.id) {
+		const type = params.item.type?.replace(/[A-Z]/g, (letter) => '_' + letter.toLowerCase());
+		const item = { ...params.item, type };
+		if (isToolItem(item)) {
+			upsertActivity(trace, item.id, itemActivity(item),
+				method === 'item/started' ? 'running' : item.status ?? 'completed', new Date().toISOString());
+			signalCodexActivity(trace);
+		}
+	}
+}
+
+export function clearNativeCodexActivities() {
+	if (!nativeRecords.size) return;
+	nativeRecords.clear();
+	store.bumpRevision('conversations');
+}
+
 export function currentCodexActivities(conversationIds) {
 	const output = [];
 	for (const id of conversationIds) {
+		const native = nativeRecords.get(id);
+		if (native) {
+			output.push({ id, model: native.model, activities: native.activities.slice(-12), generating: true });
+			continue;
+		}
 		const trace = records.get(id);
 		if (!trace || (!trace.requests && Date.now() - trace.updatedAt > timeout)) continue;
 		const activities = trace.activities.filter((row) => pendingStatuses.has(row.status));
@@ -64,4 +103,10 @@ export function currentCodexActivities(conversationIds) {
 		output.push({ id, model: trace.model, activities: activities.slice(-12), generating: trace.requests > 0 });
 	}
 	return output;
+}
+
+export function currentNativeOrigin(roomId) {
+	const trace = nativeRecords.get(roomId) ?? records.get(roomId);
+	if (!trace || Date.now() - trace.updatedAt > timeout) return {};
+	return { nativeTurnId: trace.turnId, model: trace.model };
 }

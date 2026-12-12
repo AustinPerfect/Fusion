@@ -1,19 +1,27 @@
 <script lang="ts">
 	import { onMount, tick, untrack } from 'svelte';
-	import { ArrowUp, ChevronDown, CircleUserRound, FolderOpen, History, ListChecks, MoreHorizontal, Plus, ShieldCheck, Square, Terminal, X } from '@lucide/svelte';
+	import { ArrowUp, CircleUserRound, FolderOpen, History, ListChecks, MoreHorizontal, Plus, ShieldCheck, Square, Terminal, X } from '@lucide/svelte';
 	import { renderContent } from '$lib/formatMessage';
 	import { loadComposerDraft, saveComposerDraft } from '$lib/composerDrafts';
+	import type { ImageAttachmentUpload } from '$lib/api';
+	import { imageDataUrl } from '$lib/imageAttachments';
+	import { subscribeLiveUpdates } from '$lib/liveUpdates';
+	import { nativeTimeline, type ModelReport } from '$lib/native-timeline';
+	import FusionActivityGroup, { readableModel } from './FusionActivityGroup.svelte';
+	import FusionImagePicker from './FusionImagePicker.svelte';
+	import ImageAttachmentPreviews from './ImageAttachmentPreviews.svelte';
 	import {
 		nativeBase, nativeRequest, rpc, describeItem, historyEntries, publicText,
 		type BridgeState, type NativeEvent, type NativeModel, type Pending, type Thread,
 		type TimelineEntry, type Turn, type WorkContext,
 	} from '$lib/codex-native';
 
-	let { initialThreadId = '', onContextChange, onThreadChange, promptDraft, workspaceDraft }: {
+	let { initialThreadId = '', onContextChange, onThreadChange, promptDraft, workspaceDraft, embedded = false }: {
 		initialThreadId?: string; onContextChange?: (context: WorkContext) => void;
 		onThreadChange?: (id: string) => void;
 		promptDraft?: { value: string; id: number };
 		workspaceDraft?: { path: string; id: number };
+		embedded?: boolean;
 	} = $props();
 
 	type Panel = '' | 'history' | 'new' | 'account' | 'manage';
@@ -35,7 +43,10 @@
 	let source: EventSource | undefined, mounted = false, cursor = 0, booting = $state(false);
 	let loadingEvents: NativeEvent[] | null = null, finishedTurns = new Set<string>();
 	let lastWorkspaceId: number | undefined;
-	let sendAttempt: { key: string; id: string } | undefined;
+	let sendAttempt: { key: string; id: string; images: ImageAttachmentUpload[] } | undefined;
+	let images = $state<ImageAttachmentUpload[]>([]);
+	let readingImages = $state(false);
+	let composer = $state<HTMLDivElement>();
 	let requestedId = '', timer: ReturnType<typeof setTimeout> | undefined;
 	const scope = (id: string) => 'fusion.codex.native.' + (id || 'new');
 	const titleFor = (thread: Thread) => publicText(thread.name || thread.preview || '未命名对话').split('\n')[0];
@@ -43,11 +54,38 @@
 	const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 	const formatDate = (value?: number) => value ? new Date(value * 1000).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }) : '';
 	const activeModel = $derived(models.find(m => m.model === model || m.id === model));
+	const canCompose = $derived(ready && !opening && (!currentId ? !initialThreadId : attached));
 	const localPending = $derived(pending.filter(p => (p.params.threadId || p.params.conversationId) === currentId));
 	const currentCommand = $derived(rows.findLast(row => row.command));
 	const latestText = $derived(rows.findLast(row => (row.kind === 'assistant' || row.kind === 'user') && row.body)?.body ?? '');
 	const turnSteps: Record<string, string> = { pending: '待办', inProgress: '进行中', completed: '已完成' };
-	const states: Record<string, string> = { inProgress: '进行中', completed: '完成', failed: '失败', declined: '已拒绝' };
+	let reports = $state<ModelReport[]>([]);
+	let reportError = $state('');
+	const timeline = $derived(nativeTimeline(rows, reports, !!historyCursor));
+	const turnModels = new Map<string, string>();
+	$effect(() => {
+		const id = currentId;
+		reports = [];
+		reportError = '';
+		if (!id) return;
+		let stale = false, sequence = 0;
+		async function refreshReports() {
+			const request = ++sequence;
+			try {
+				const data = await nativeRequest<ModelReport[]>('/conversation-work?threadId=' + encodeURIComponent(id));
+				if (stale || sequence !== request || currentId !== id) return;
+				const stick = body && body.scrollHeight - body.clientHeight - body.scrollTop < 90;
+				reports = data;
+				reportError = '';
+				if (stick) scrollToEnd();
+			} catch (e) {
+				if (!stale && sequence === request) reportError = '模型汇报暂时无法同步 · ' + errorText(e);
+			}
+		}
+		void refreshReports();
+		const stop = subscribeLiveUpdates(['conversations', 'tasks'], refreshReports);
+		return () => { stale = true; stop(); };
+	});
 
 	$effect(() => {
 		onContextChange?.({ threadId: currentId, cwd, activeTurnId, latestText,
@@ -101,6 +139,7 @@
 	}
 	function upsert(row: TimelineEntry) {
 		const index = rows.findIndex(r => r.key === row.key);
+		row.model ||= rows[index]?.model || turnModels.get(row.turnId);
 		if (index < 0) rows.push(row);
 		else rows[index] = row;
 	}
@@ -123,6 +162,7 @@
 			upsert({ key: turnId + ':steps', turnId, kind: 'plan', title: '任务进度', status: '', body: p.plan.map(s => '- ' + (turnSteps[s.status] || s.status) + ' · ' + s.step).join('\n') });
 		} else if (method === 'turn/started') {
 			activeTurnId = turnId;
+			turnModels.set(turnId, p.turn?.model || model);
 		} else if (method === 'turn/completed') {
 			finishedTurns.add(turnId);
 			if (turnId === activeTurnId) activeTurnId = '';
@@ -232,6 +272,8 @@
 	}
 
 	function chooseThread(id: string, path: string) {
+		images = [];
+		turnModels.clear();
 		currentId = id; cwd = path; current = null; activeTurnId = ''; attached = false;
 		rows = []; historyCursor = ''; model = ''; effort = ''; error = ''; panel = ''; answers = {};
 		finishedTurns = new Set(); draft = loadComposerDraft(scope(id));
@@ -296,7 +338,8 @@
 	}
 	async function send() {
 		const text = draft.trim(), original = draft, fromId = currentId, token = epoch;
-		if (!text || !ready || opening || busy || threadAction || (fromId && !attached)) return;
+		const selectedImages = images;
+		if ((!text && !selectedImages.length) || readingImages || !canCompose || busy || threadAction) return;
 		busy = true; error = '';
 		try {
 			let id = fromId;
@@ -310,20 +353,23 @@
 				requestedId = id;
 				onThreadChange?.(id);
 			}
-			const message = [{ type: 'text', text, text_elements: [] }];
+			const message = text ? [{ type: 'text', text, text_elements: [] }] : [];
 			const turn = activeTurnId;
 			const attemptKey = JSON.stringify([id, turn, text]);
-			if (sendAttempt?.key !== attemptKey) sendAttempt = { key: attemptKey, id: crypto.randomUUID() };
+			if (sendAttempt?.key !== attemptKey || sendAttempt.images !== selectedImages) {
+				sendAttempt = { key: attemptKey, id: crypto.randomUUID(), images: selectedImages };
+			}
 			const clientUserMessageId = sendAttempt.id;
 			if (turn) {
-				await rpc('turn/steer', { threadId: id, expectedTurnId: turn, input: message, clientUserMessageId });
+				await rpc('turn/steer', { threadId: id, expectedTurnId: turn, input: message, clientUserMessageId }, selectedImages);
 			} else {
-				const res = await rpc<{turn: Turn}>('turn/start', { threadId: id, input: message, clientUserMessageId, ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
+				const res = await rpc<{turn: Turn}>('turn/start', { threadId: id, input: message, clientUserMessageId, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, selectedImages);
 				if (epoch === token && !finishedTurns.has(res.turn.id) && res.turn.status === 'inProgress') activeTurnId = res.turn.id;
 				if (epoch === token) for (const entry of historyEntries([res.turn])) if (!rows.some(r => r.key === entry.key)) upsert(entry);
 			}
 			sendAttempt = undefined;
 			if (epoch === token && original === draft) editDraft('');
+			if (epoch === token && images === selectedImages) images = [];
 			scrollToEnd();
 		} catch (e) { if (epoch === token) error = errorText(e); }
 		finally { busy = false; }
@@ -423,18 +469,20 @@
 </script>
 
 <section class="workbench" aria-label="原生 Codex 对话">
-	<header class="bar">
+	<header class="bar" class:embedded>
 		<div class="thread-heading"><span class="connection" class:online={connection === '已连接'} title={connection}></span>
-			<div><strong>{current ? titleFor(current) : currentId ? '正在打开对话' : '新的 Codex 对话'}</strong>
+			<div>{#if !embedded}<strong>{current ? titleFor(current) : currentId ? '正在打开对话' : '新的 Codex 对话'}</strong>{/if}
 				<small title={cwd}>{cwd ? folder(cwd) + ' · ' : ''}{activeTurnId ? 'Codex 正在工作' : connection}</small></div>
 		</div>
 		<nav aria-label="对话操作">
+			{#if !embedded}
 			<button title="对话历史" aria-label="对话历史" class:chosen={panel === 'history'} disabled={busy} onclick={() => { panel = panel === 'history' ? '' : 'history'; if (panel === 'history') void refreshList(); }}><History size={16}/><span>历史</span></button>
 			<button title="新建对话" aria-label="新建对话" disabled={busy} class:chosen={panel === 'new'} onclick={() => { newCwd = cwd; panel = panel === 'new' ? '' : 'new'; }}><Plus size={16}/><span>新建</span></button>
 			{#if currentId}<button type="button" title="管理对话" aria-label="管理对话" class:chosen={panel === 'manage'} disabled={!current || opening || busy || !!threadAction} onclick={() => {
 				titleDraft = current ? titleFor(current) : '';
 				panel = panel === 'manage' ? '' : 'manage';
 			}}><MoreHorizontal size={17}/></button>{/if}
+			{/if}
 			<button title="账户与工具" aria-label="账户与工具" class:chosen={panel === 'account'} onclick={showAccount}><CircleUserRound size={17}/></button>
 		</nav>
 	</header>
@@ -511,17 +559,40 @@
 				</div>
 			{:else if !rows.length && opening}<p class="empty">正在读取原对话…</p>
 			{:else if !rows.length}<p class="empty">此对话暂无消息</p>{/if}
-			{#each rows as row (row.key)}
+			{#if reportError}<p role="status" class="empty">{reportError}</p>{/if}
+			{#each timeline as row (row.key)}
+				{@const author = readableModel(row.model || 'Codex')}
 				{#if row.kind === 'user'}
-					<div class="user-message">{row.body}</div>
+					<div class="user-message">
+						{row.body}
+						<ImageAttachmentPreviews fusion message attachments={(row.images ?? []).map((image, index) => ({
+							id: image.id + ':' + index, name: image.name, mimeType: image.mime_type, size: image.size_bytes, src: image.url,
+						}))} />
+						{#if row.unavailableImages}<small>原始资料中还有 {row.unavailableImages} 项附件无法预览</small>{/if}
+					</div>
 				{:else if row.kind === 'assistant'}
-					{#if publicText(row.body)}<article class="assistant"><strong>Codex</strong><div class="prose">{@html renderContent(publicText(row.body), { openLinksInNewWindow: true, omitImages: true })}</div></article>{/if}
+					{#if row.report?.sync}
+						{@const event = row.report.sync}
+						<FusionActivityGroup model={author} headlineText={row.body} activities={[{ id: row.key, note: row.body, detail: event.detail, paths: event.files, plugin: event.plugin,
+							categories: [event.plugin ? 'plugin' : event.files?.length ? 'file_write' : 'tool'] }]}/>
+					{:else}
+						{#if row.report?.run}
+							{@const run = row.report.run}
+							<FusionActivityGroup model={author} task={run.title} activities={run.activities} proxy={run.proxyActivities} files={run.files} live={row.report.live}/>
+						{/if}
+						{#if publicText(row.body)}
+							<article class="assistant" aria-label={author}>
+									{#if row.report?.live || !(row.report?.run?.activities?.length || row.report?.run?.proxyActivities?.length || row.report?.run?.files?.length)}
+										<strong>{author}{row.report?.live ? ' · 执行中' : ''}</strong>
+									{/if}
+								<div class="prose">{@html renderContent(publicText(row.body), { openLinksInNewWindow: true, omitImages: true })}</div>
+							</article>
+						{/if}
+					{/if}
 				{:else if row.kind === 'plan'}
-					<div class="plan"><strong><ListChecks size={15}/>{row.title}</strong><div class="prose">{@html renderContent(publicText(row.body), {openLinksInNewWindow: true, omitImages: true})}</div></div>
+					<div class="plan"><strong><ListChecks size={15}/>{author} · {row.title}</strong><div class="prose">{@html renderContent(publicText(row.body), {openLinksInNewWindow: true, omitImages: true})}</div></div>
 				{:else}
-					<details class="activity"><summary><Terminal size={14}/><span>{row.title}</span>{#if row.status}<small>{states[row.status] || row.status}</small>{/if}<ChevronDown size={13}/></summary>
-						{#if row.body}<pre>{row.body}</pre>{:else}<p>{row.status ? states[row.status] || row.status : '已记录此操作'}</p>{/if}
-					</details>
+					<FusionActivityGroup model={author} activities={row.actions} live={row.turnId === activeTurnId}/>
 				{/if}
 			{/each}
 		</div>
@@ -573,12 +644,16 @@
 				{/if}
 			</div>
 		{/each}
-		<div class="composer">
+		<div class="composer" bind:this={composer}>
+			<ImageAttachmentPreviews fusion attachments={images.map((image) => ({ name: image.name, src: imageDataUrl(image), mimeType: image.mime_type }))}
+				onremove={busy ? undefined : (index) => { images = images.filter((_, i) => i !== index); }} />
 			<textarea rows="2" aria-label="给 Codex 发消息" placeholder={activeTurnId ? '补充要求，调整本轮方向…' : '给 Codex 布置任务…'} bind:this={input} value={draft}
 				oninput={e => editDraft(e.currentTarget.value)}
 				onkeydown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); void send(); } }}></textarea>
 			<div class="composer-bar">
 				<div class="picks">
+					<FusionImagePicker target={composer} bind:images bind:busy={readingImages} disabled={busy || !canCompose}
+						onerror={(message) => { error = message; }} />
 					<label><span class="sr-only">Codex 模型</span><select aria-label="Codex 模型" title={modelListError || provider || undefined} value={model} disabled={opening || busy || !!activeTurnId || modelsLoading} onchange={e => changeModel(e.currentTarget.value)}>
 						<option value="">默认模型</option>{#if model && !activeModel}<option value={model}>{model}</option>{/if}
 						{#each models as m}<option value={m.model || m.id}>{m.displayName || m.model || m.id}</option>{/each}
@@ -591,7 +666,7 @@
 				</div>
 				<div class="send-controls">
 					{#if activeTurnId}<button class="stop" aria-label="停止本轮" title="停止本轮" onclick={interrupt} disabled={busy}><Square size={13}/></button>{/if}
-					<button class="send" aria-label={activeTurnId ? '补充本轮' : '发送消息'} title={activeTurnId ? '补充本轮' : '发送消息'} disabled={!draft.trim() || !ready || opening || busy || !!threadAction || (!!currentId && !attached)} onclick={send}><ArrowUp size={18}/></button>
+					<button class="send" aria-label={activeTurnId ? '补充本轮' : '发送消息'} title={activeTurnId ? '补充本轮' : '发送消息'} disabled={(!draft.trim() && !images.length) || readingImages || !canCompose || busy || !!threadAction} onclick={send}><ArrowUp size={18}/></button>
 				</div>
 			</div>
 		</div>
@@ -600,16 +675,19 @@
 </section>
 
 <style>
-	.workbench { --line: var(--fusion-hairline, hsl(var(--border))); --brand: var(--fusion-brand,#147b75); --soft: hsl(var(--muted)); --muted: hsl(var(--muted-foreground)); --paper: hsl(var(--background)); display:flex; flex-direction:column; position:relative; height:100%; min-height:0; min-width:0; color:hsl(var(--foreground)); background:var(--paper); container-type:inline-size; }
+	.workbench { --line: var(--fusion-hairline, hsl(var(--border))); --brand: var(--fusion-brand,#147b75); --soft: hsl(var(--muted)); --muted: hsl(var(--muted-foreground)); --paper: var(--fusion-chat-paper,hsl(var(--background))); display:flex; flex-direction:column; position:relative; height:100%; min-height:0; min-width:0; color:hsl(var(--foreground)); background:var(--paper); container-type:inline-size; }
 	button, select, input, textarea { font:inherit; }
 	button { cursor:pointer; }
 	button:disabled, select:disabled { opacity:.5; cursor:default; }
 	button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible { outline:2px solid var(--brand); outline-offset:2px; }
 	.bar { display:flex; justify-content:space-between; align-items:center; gap:8px; min-height:58px; padding:8px clamp(12px,3%,28px); border-bottom:1px solid var(--line); }
-	.thread-heading,.bar nav,.bar button,.panel-title,.account-line,.options,.activity summary,.composer-bar,.picks,.send-controls,.footnote,.footnote span,.approval>strong,.plan>strong { display:flex; align-items:center; gap:8px; }
+	.bar.embedded { min-height:36px;padding-block:2px;border-bottom:none; }
+	.reading > :global(.activity-group + .assistant) { margin-top:-14px; }
+	.composer textarea { resize:none; }
+	.thread-heading,.bar nav,.bar button,.panel-title,.account-line,.options,.composer-bar,.picks,.send-controls,.footnote,.footnote span,.approval>strong,.plan>strong { display:flex; align-items:center; gap:8px; }
 	.thread-heading,.thread-heading>div { min-width:0; }
 	.thread-heading strong,.thread-list strong,.recent strong { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-	.thread-heading strong { font-size:14px; font-weight:650; }.thread-heading small,.recent small,.thread-list small,.thread-list time,.footnote,.activity small,.drawer p,.empty { color:var(--muted); font-size:12px; }
+	.thread-heading strong { font-size:14px; font-weight:650; }.thread-heading small,.recent small,.thread-list small,.thread-list time,.footnote,.drawer p,.empty { color:var(--muted); font-size:12px; }
 	.connection { width:7px;height:7px;flex:none;border-radius:50%;background:var(--muted); }.connection.online {background:var(--brand);}
 	nav { flex:none; }.bar button,.panel-title button,.notice button,.stop { border:0;background:transparent;border-radius:7px;padding:6px;color:var(--muted);font-size:12px; }
 	button.chosen,.bar button:hover,.panel-title button:hover,.recent button:hover,.thread-list button:hover,.thread-list button.selected,.options button.chosen { background:var(--soft);color:hsl(var(--foreground)); }
@@ -618,22 +696,22 @@
 	.field,.options button,.primary {border:1px solid var(--line);border-radius:7px;background:var(--paper);color:inherit;padding:7px 10px;font-size:13px;}
 	.field {width:100%;min-width:0;}.drawer form,.approval form { display:grid;gap:8px; }.drawer label,.approval label {font-size:13px;}
 	.primary,.options .primary {background:var(--brand);color:white;border-color:var(--brand);justify-self:start;}
-	.account-line,.drawer details {font-size:13px;margin:10px 0;}.drawer summary,.activity summary {cursor:pointer;}.drawer ul {padding-left:18px;max-height:180px;overflow:auto;line-height:1.65;}
+	.account-line,.drawer details {font-size:13px;margin:10px 0;}.drawer summary {cursor:pointer;}.drawer ul {padding-left:18px;max-height:180px;overflow:auto;line-height:1.65;}
 	.text-action,.older {color:var(--brand);font-size:12px;border:0;background:transparent;padding:5px;}.notice {display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--line);padding:8px 15px;background:var(--soft);font-size:13px;overflow-wrap:anywhere;}.notice span {flex:1;}
-	.transcript { flex:1;min-height:0;overflow:auto;overscroll-behavior:contain; }.reading,.foot { width:min(100%,810px);margin:0 auto;padding:18px clamp(12px,4%,36px); }.reading {display:flex;flex-direction:column;gap:12px;}.empty,.older {align-self:center;}.welcome {padding:clamp(20px,7vh,75px) 0 12px;}.mark {display:inline-flex;color:var(--brand);}
+	.transcript { flex:1;min-height:0;overflow:auto;overscroll-behavior:contain; }.reading,.foot { width:min(100%,810px);margin:0 auto;padding:18px clamp(12px,4%,36px); }.reading {display:flex;flex-direction:column;gap:18px;min-width:0;}.reading>* {min-width:0;}.empty,.older {align-self:center;}.welcome {padding:clamp(20px,7vh,75px) 0 12px;}.mark {display:inline-flex;color:var(--brand);}
 	.welcome h2 {font-size:clamp(21px,3.8cqw,30px);font-weight:620;letter-spacing:-.035em;margin:8px 0 24px;}.welcome h3 {font-size:12px;color:var(--muted);margin-bottom:8px;font-weight:550;}
 	.recent,.thread-list {display:grid;gap:2px;}.thread-list {margin:7px 0;}.recent button,.thread-list button { width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;border:0;border-radius:7px;padding:8px;background:transparent;color:inherit;}.recent button {border-bottom:1px solid var(--line);border-radius:0;}.recent button>div,.thread-list button>span {min-width:0;}.recent strong,.thread-list strong {font-size:13px;font-weight:500;}.recent button>span {color:var(--muted);}
 	.history-filter {margin:10px 0 4px;}.archived-row {display:flex;align-items:center;justify-content:space-between;padding:6px 8px;gap:8px;}.archived-row>span {min-width:0;}.archived-row button {width:auto;white-space:nowrap;}
 	.user-message {align-self:flex-end;max-width:88%;padding:10px 15px;border-radius:16px;background:var(--soft);white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.65;}
-	.assistant>strong,.plan>strong {font-size:12px;font-weight:650;color:var(--muted);}.prose {font-size:14px;line-height:1.7;overflow-wrap:anywhere;margin-top:4px;}
-	.prose :global(pre),.activity pre,.approval pre {overflow:auto;max-height:340px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);padding:10px;border-radius:7px;font:12px/1.55 ui-monospace,monospace;}
+	.assistant>strong,.plan>strong {font-size:12px;font-weight:650;color:var(--muted);}.prose {font-size:15px;line-height:1.7;overflow-wrap:anywhere;margin-top:4px;}
+	.prose :global(pre),.approval pre {overflow:auto;max-height:340px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--soft);padding:10px;border-radius:7px;font:12px/1.55 ui-monospace,monospace;}
 	.prose :global(ul),.prose :global(ol) {padding-inline-start:1.5em;}.prose :global(ul){list-style:disc;}.prose :global(ol){list-style:decimal;}.prose :global(p + p),.prose :global(pre){margin:8px 0;}.prose :global(a){text-decoration:underline;}.prose :global(h1),.prose :global(h2),.prose :global(h3){font-weight:650;margin:14px 0 4px;}
-	.plan,.approval {border:1px solid var(--line);border-radius:10px;padding:12px 14px;}.activity {min-width:0;} .activity summary {color:var(--muted);font-size:12px;list-style:none;}.activity summary::-webkit-details-marker {display:none;}.activity summary>span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}.activity summary :global(svg) {flex:none;}.activity p {font-size:12px;color:var(--muted);padding:4px 22px;}.activity pre {margin-top:5px;}
+	.plan,.approval {border:1px solid var(--line);border-radius:10px;padding:12px 14px;}
 	.foot {flex:none;padding-top:6px;padding-bottom:8px;max-height:55%;overflow:auto;}
 	.approval {margin-bottom:8px;border-color:color-mix(in srgb,var(--brand) 50%,var(--line));display:grid;gap:7px;font-size:13px;}
-	.approval pre {max-height:120px;}.options {flex-wrap:wrap;}.composer {border:1px solid var(--line);background:var(--paper);border-radius:14px;padding:10px 12px;box-shadow:0 2px 6px #00000008;}.composer:focus-within {border-color:color-mix(in srgb,var(--brand) 55%,var(--line));}
-	.composer textarea {outline:none;resize:vertical;min-height:50px;max-height:20vh;width:100%;background:transparent;color:inherit;font-size:14px;line-height:1.5;}.composer textarea:focus-visible {outline:none;}
-	.picks {min-width:0;gap:5px;}.picks label {min-width:0;}.picks select {max-width:160px;min-width:0;width:100%;background:var(--soft);border:0;border-radius:6px;padding:4px;color:var(--muted);font-size:11px;}
-	.send,.stop {display:grid;place-items:center;width:30px;height:30px;border-radius:50%;}.send {background:var(--brand);color:white;}.send:disabled {background:var(--soft);color:var(--muted);opacity:1;}.stop {border:1px solid var(--line);}.footnote {margin:5px 3px 0;font-size:11px;}
+	.approval pre {max-height:120px;}.options {flex-wrap:wrap;}.composer {border:1px solid var(--line);background:var(--fusion-chat-field,var(--paper));border-radius:22px;padding:14px 16px 11px;box-shadow:0 4px 18px #00000009;}.composer:focus-within {border-color:color-mix(in srgb,var(--brand) 55%,var(--line));}
+	.composer textarea {outline:none;min-height:50px;max-height:20vh;width:100%;background:transparent;color:inherit;font-size:14px;line-height:1.5;}.composer textarea:focus-visible {outline:none;}
+	.picks {min-width:0;gap:5px;}.picks label {min-width:0;}.picks select {max-width:160px;min-width:0;width:100%;background:transparent;border:0;border-radius:6px;padding:4px;color:var(--muted);font-size:12px;}
+	.send,.stop {display:grid;place-items:center;width:30px;height:30px;border-radius:50%;}.send {background:hsl(var(--foreground));color:var(--paper);}.send:disabled {background:var(--soft);color:var(--muted);opacity:1;}.stop {border:1px solid var(--line);}.footnote {margin:5px 3px 0;font-size:11px;}
 	@container(max-width:480px){.bar nav{gap:2px;}.bar nav span{display:none;}.reading,.foot{padding-inline:12px;}.picks select{max-width:115px;}.welcome{padding-top:20px;}}
 </style>

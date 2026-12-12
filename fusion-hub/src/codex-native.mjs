@@ -1,8 +1,12 @@
+import { fusionToolConfig, leadInstructions } from './conversation-work.mjs';
+import { invalidateUsage } from './usage.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { createInterface } from 'node:readline';
-import { executables } from './executables.mjs';
+import { appServerCodex } from './executables.mjs';
+import { attachmentBodyLimit, attachmentFile, originalMessageImages, saveUploads } from './attachments.mjs';
+import { clearNativeCodexActivities, observeNativeCodexActivity } from './live-codex.mjs';
 
 const rpcMethods = new Set([
 	'thread/start', 'thread/resume', 'thread/fork', 'thread/archive', 'thread/unarchive',
@@ -22,8 +26,15 @@ const disconnected = () => fault(-32002, 'Codex 原生连接已断开。请刷�
 const timedOut = () => fault(-32003, 'Codex 原生接口响应超时。请刷新对话确认执行状态。', 504);
 
 function encode(value) {
-	return JSON.stringify(value, (_key, item) => item?.type === 'reasoning' && Array.isArray(item.content) && item.content.length
-		? { ...item, content: [] } : item);
+	return JSON.stringify(value, (_key, item) => {
+		if (item?.type === 'reasoning' && Array.isArray(item.content) && item.content.length) return { ...item, content: [] };
+		if (item?.type === 'userMessage' && Array.isArray(item.content)) {
+			const { count, images } = originalMessageImages(item.content);
+			if (count) return { ...item, images, unavailableImages: count - images.length,
+				content: item.content.filter((block) => block.type === 'text') };
+		}
+		return item;
+	});
 }
 
 function validDecision({ method, params }, result) {
@@ -66,6 +77,7 @@ class CodexConnection {
 	nextId = 0;
 	child = null;
 	starting = null;
+	initialAccount = true;
 
 	state() {
 		return {
@@ -124,6 +136,8 @@ class CodexConnection {
 		}
 		this.requests.clear();
 		this.pending.clear();
+		clearNativeCodexActivities();
+		invalidateUsage();
 		child.kill();
 		this.publish('fusion/connection', { status: this.status, error: this.error });
 	}
@@ -149,8 +163,11 @@ class CodexConnection {
 	async connect() {
 		this.status = 'starting';
 		this.error = null;
-		const child = spawn(executables.codex, ['app-server', '--listen', 'stdio://'], { stdio: ['pipe', 'pipe', 'ignore'] });
+		const child = spawn(appServerCodex, [...fusionToolConfig(), 'app-server', '--listen', 'stdio://'], {
+			stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, CODEX_THREAD_ID: '', FUSION_ORIGIN_RUN: '' },
+		});
 		this.child = child;
+		this.initialAccount = true;
 		const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
 		lines.on('error', () => this.stop(child, disconnected()));
 		lines.on('line', (line) => {
@@ -205,16 +222,27 @@ class CodexConnection {
 			}
 			return;
 		}
+		if (method === 'account/updated' || method === 'account/rateLimits/updated') {
+			// The app server announces its initial account just after initialize.
+			// Keep the first in-flight read, but invalidate on later account changes.
+			invalidateUsage({ initial: this.initialAccount && method === 'account/updated' });
+			this.initialAccount = false;
+		}
+		observeNativeCodexActivity(method, params);
 		this.publish(method, params);
 	}
 
 	async rpc(method, params) {
+		if (method === 'account/login/start' || method === 'account/logout') this.initialAccount = false;
 		if (!rpcMethods.has(method)) throw fault(-32601, 'Fusion 未开放这个 Codex 方法。', 404);
 		if (!isObject(params)) throw fault(-32602, 'params 必须是对象。');
 		if (method === 'account/login/start' && !['chatgpt', 'chatgptDeviceCode'].includes(params.type)) {
 			throw fault(-32602, '请通过 ChatGPT 登录页面或设备码登录。');
 		}
 		const child = await this.ready();
+		if (['thread/start', 'thread/resume', 'thread/fork'].includes(method) && !params.developerInstructions) {
+			params = { ...params, developerInstructions: leadInstructions };
+		}
 		if (method === 'thread/list') params = { modelProviders: [], ...params };
 		if (method === 'thread/resume' || method === 'thread/fork') {
 			if (!params.threadId) throw fault(-32602, '请选择要继续的原生对话。');
@@ -249,6 +277,10 @@ class CodexConnection {
 }
 
 const native = new CodexConnection();
+export async function readCodexRateLimits() {
+	const child = await native.ready();
+	return native.request(child, 'account/rateLimits/read', {}, 9_500);
+}
 const prefix = '/api/fusion/codex/';
 const routes = new Map([['state', 'GET'], ['events', 'GET'], ['rpc', 'POST'], ['respond', 'POST']]);
 
@@ -257,7 +289,7 @@ async function readJson(req) {
 	const chunks = [];
 	for await (const chunk of req) {
 		bytes += chunk.length;
-		if (bytes > 5 * 1024 * 1024) throw fault(-32602, '请求内容过大。', 413);
+		if (bytes > attachmentBodyLimit) throw fault(-32602, '请求内容过大。', 413);
 		chunks.push(chunk);
 	}
 	try {
@@ -285,7 +317,15 @@ export async function handleCodexNativeRoutes(req, res, url) {
 			native.events(res, after);
 		} else {
 			const body = await readJson(req);
-			const result = route === 'rpc' ? await native.rpc(body.method, body.params ?? {}) : native.respond(body);
+			let params = body.params ?? {};
+			if (body.images !== undefined) {
+				if (!['turn/start', 'turn/steer'].includes(body.method) || !Array.isArray(params.input)) {
+					throw fault(-32602, '图片只能添加到 Codex 消息。');
+				}
+				params = { ...params, input: [...params.input, ...saveUploads(body.images)
+					.map((image) => ({ type: 'localImage', path: attachmentFile(image.id) }))] };
+			}
+			const result = route === 'rpc' ? await native.rpc(body.method, params) : native.respond(body);
 			json(res, 200, { result });
 		}
 	} catch (error) {

@@ -47,17 +47,23 @@ async function skillsIn(root, relative) {
 }
 
 function mcpEntries(data) {
-	const entries = object(data?.mcpServers) ? data.mcpServers : data;
+	const entries = data?.mcpServers ?? data?.mcp_servers ?? data;
 	if (!object(entries)) return [];
 	return Object.entries(entries).filter(([, definition]) => object(definition) &&
 		['type', 'command', 'url'].some((key) => Object.hasOwn(definition, key)));
 }
 
 function transportOf(value) {
-	if (['stdio', 'http', 'sse', 'ws', 'websocket'].includes(value.type)) return value.type;
+	if (['http', 'streamable-http', 'streamable_http'].includes(value.type)) return 'streamable-http';
+	if (['stdio', 'sse', 'ws', 'websocket'].includes(value.type)) return value.type;
 	if (value.type != null) return 'unknown';
 	if (typeof value.command === 'string') return 'stdio';
-	return typeof value.url === 'string' ? 'http' : 'unknown';
+	return typeof value.url === 'string' ? 'streamable-http' : 'unknown';
+}
+
+function hasAuth(value) {
+	const auth = value.extensions?.['com.openai']?.auth ?? value.auth;
+	return Boolean((auth?.type && auth.type !== 'none') || value.env || value.headers || value.envHttpHeaders || value.oauth || value.bearerTokenEnvVar);
 }
 
 export async function inspectPlugin(directory) {
@@ -107,11 +113,11 @@ export async function inspectPlugin(directory) {
 	const servers = [...serverMap].slice(0, 100).map(([name, variants]) => {
 		const transports = [...new Set(variants.map(transportOf))];
 		return {
-			name, transports, portableTransport: transports.length === 1 && ['http', 'stdio'].includes(transports[0]),
-			configuresAuth: variants.some((value) => Boolean(value.env || value.headers || value.oauth || value.bearerTokenEnvVar)),
+			name, transports, portableTransport: transports.length === 1 && ['streamable-http', 'stdio'].includes(transports[0]),
+			configuresAuth: variants.some(hasAuth),
 		};
 	});
-	if (await localFile(root, 'hooks/hooks.json')) manual.add('Hooks 需要按目标客户端支持的事件重新检查。');
+	if (await localFile(root, 'hooks/hooks.json') || await localFile(root, 'hooks.json')) manual.add('Hooks 需要按目标客户端支持的事件重新检查。');
 	if (await localFile(root, '.app.json')) manual.add('OpenAI Apps 映射和账号授权由原平台管理。');
 	if (!manifests.length && !skillNames.length && !servers.length && !unreadable.size) throw invalid('未找到插件清单、技能或 MCP 配置。', 404);
 	return {

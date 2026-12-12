@@ -106,7 +106,8 @@ export class LocalScheduler {
 		const rawWorker = values.agent_id || null;
 		const agent_id = rawWorker === 'codex-orchestrator' ? 'codex-worker' : rawWorker;
 		if (agent_id && !WORKER_DEFINITIONS.some((worker) => worker.id === agent_id && worker.role === 'worker')) throw invalid('请选择可用的执行节点。');
-		const conversation_id = values.conversation_id ?? 'conv-codex-main';
+		const conversation_id = values.conversation_id;
+		if (!conversation_id || (conversation_id === 'conv-codex-main' && old?.conversation_id !== conversation_id)) throw invalid('请选择要接收结果的对话。');
 		this.backend.validateTarget(conversation_id);
 		const schedule_type = values.schedule_type ?? 'cron';
 		if (!['once', 'cron'].includes(schedule_type)) throw invalid('请选择单次或周期任务。');

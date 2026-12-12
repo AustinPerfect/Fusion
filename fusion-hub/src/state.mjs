@@ -1,3 +1,4 @@
+import { reportMetadata } from './conversation-work.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -117,45 +118,15 @@ function createInitialState() {
 				created_at: createdAt,
 				updated_at: createdAt,
 				agent_ids: WORKER_DEFINITIONS.map((w) => w.id),
-				conversation_count: 1,
+				conversation_count: 0,
 				task_count: 0,
 			},
 		],
-		conversations: [
-			{
-				id: 'conv-codex-main',
-				project_id: 'fusion-main',
-				title: 'Fusion 协作',
-				icon: '🧭',
-				created_at: createdAt,
-				updated_at: createdAt,
-				last_message_at: createdAt,
-				participants: WORKER_DEFINITIONS.map((w) => ({
-					participant_type: 'agent',
-					participant_id: w.id,
-					joined_at: createdAt,
-				})),
-			},
-		],
+		conversations: [],
 		chatRooms: {},
 		canvases: {},
 		backgroundSessions: {},
-		conversationMessages: {
-			'conv-codex-main': [
-				{
-					id: 1,
-					conversation_id: 'conv-codex-main',
-					sender_type: 'system',
-					sender_id: 'fusion-hub',
-					sender_name: 'Fusion 主控中心',
-					content: '已就绪：请在 Codex 中照常对话（gpt-6.2-sol high），任务分配、模型思考/工具进度、共享上下文和文件改动会实时同步到本控制面板。',
-					message_type: 'status',
-					linked_task_id: null,
-					metadata: {},
-					created_at: createdAt,
-				},
-			],
-		},
+		conversationMessages: {},
 		delegations: [], // Each delegation represents a task assigned to a worker
 		reviews: [],
 		autoReviewEnabled: true,
@@ -182,7 +153,7 @@ function createInitialState() {
 				source_kind: 'orchestrator',
 				source_label: 'Fusion 主控中心',
 				target_type: 'conversation',
-				target_id: 'conv-codex-main',
+				target_id: 'fusion-main',
 				target_title: '多模型协同引擎已启动',
 				href: '/dashboard',
 				severity: 'success',
@@ -253,6 +224,15 @@ class FusionStore {
 						d.status = 'interrupted';
 						d.finishedAt = d.finishedAt || nowIso();
 						d.currentActivity = '服务重启中断';
+						if (d.conversationId && !d.isolatedReview && !d.canvasOnly) {
+							const list = merged.conversationMessages[d.conversationId] ??= [];
+							if (!list.some(m => m.linked_task_id === d.id && m.message_type !== 'delegation')) list.push({
+								id: list.reduce((n,m) => Math.max(m.id,n),0) + 1, conversation_id: d.conversationId,
+								sender_type: 'agent', sender_id: d.workerId, sender_name: d.workerTitle,
+								content: '服务重启中断了本次执行，已保留执行记录。', linked_task_id: d.id,
+								message_type: 'error', created_at: d.finishedAt, metadata: reportMetadata(d),
+							});
+						}
 					}
 				}
 				for (const canvas of Object.values(merged.canvases)) {
@@ -265,13 +245,13 @@ class FusionStore {
 				for (const room of Object.values(merged.chatRooms)) {
 					for (const turn of room.turns) {
 						if (!['queued', 'running'].includes(turn.status)) continue;
-						const delegation = merged.delegations.find((item) => item.conversationTurnId === turn.id);
-						const recorded = merged.conversationMessages[room.id]?.find((message) => message.metadata?.turnId === turn.id && message.sender_type === 'agent');
+						const delegation = merged.delegations.find((item) => item.conversationTurnId === turn.id && !item.parentDelegationId);
+						const recorded = merged.conversationMessages[room.id]?.find((message) => message.metadata?.turnId === turn.id && message.linked_task_id === delegation?.id && message.message_type === 'response');
 						turn.delegationId = delegation?.id || turn.delegationId;
 						turn.finishedAt = delegation?.finishedAt || nowIso();
 						if (recorded && delegation?.status === 'completed') {
 							turn.status = 'completed';
-							if (delegation.nativeSessionId) room.sessions[turn.worker] = delegation.nativeSessionId;
+							if (delegation.nativeSessionId && !delegation.ephemeralContinuation) room.sessions[turn.worker] = delegation.nativeSessionId;
 						} else {
 							turn.status = 'interrupted';
 							turn.error = '服务重启，本轮已中断。原消息仍保留。';
@@ -351,7 +331,7 @@ class FusionStore {
 			source_kind: partial.source_kind || 'agent',
 			source_label: partial.source_label || partial.agent_name || 'Fusion',
 			target_type: partial.target_type || 'task',
-			target_id: partial.target_id || 'conv-codex-main',
+			target_id: partial.target_id || 'fusion-main',
 			target_title: partial.target_title || '协作动态',
 			href: partial.href || '/dashboard',
 			severity: partial.severity || 'info',
@@ -370,7 +350,9 @@ class FusionStore {
 		return event;
 	}
 
-	addConversationMessage({ conversationId = 'conv-codex-main', senderType = 'agent', senderId, senderName, content, linkedTaskId = null, messageType = 'message', metadata = {} }) {
+	addConversationMessage({ conversationId, senderType = 'agent', senderId, senderName, content, linkedTaskId = null, messageType = 'message', metadata = {} }) {
+		// Unscoped jobs live in the task log. Only an exact origin may put them into a chat.
+		if (!conversationId) return null;
 		const list = this.state.conversationMessages[conversationId] || [];
 		const id = list.reduce((highest, message) => Math.max(highest, message.id), 0) + 1;
 		const msg = {
@@ -463,7 +445,8 @@ class FusionStore {
 		return false;
 	}
 
-	addSyncEvent({ kind, actor = 'codex-orchestrator', title, detail = '', files = [], plugin = null, status = 'completed' }) {
+	addSyncEvent({ kind, actor = 'codex-orchestrator', title, detail = '', files = [], plugin = null, status = 'completed',
+		conversationId, conversationTurnId, parentDelegationId, model, nativeTurnId }) {
 		const entry = {
 			id: uid('sync'),
 			kind, // 'plan' | 'file_edit' | 'plugin_call' | 'narration' | 'command' | 'context'
@@ -474,6 +457,7 @@ class FusionStore {
 			plugin,
 			status,
 			createdAt: nowIso(),
+			...(conversationId ? { conversationId } : {}),
 		};
 		this.state.syncLog.unshift(entry);
 		if (this.state.syncLog.length > 200) {
@@ -486,10 +470,15 @@ class FusionStore {
 			agent_name: this.getWorkerTitle(actor),
 			source_label: this.getWorkerTitle(actor),
 			target_type: 'conversation',
-			target_id: 'conv-codex-main',
+			target_id: conversationId || 'fusion-main',
+			href: conversationId ? '/conversations/' + encodeURIComponent(conversationId) : '/dashboard',
 			target_title: title,
 			severity: status === 'error' ? 'error' : status === 'running' ? 'info' : 'success',
 			preview: detail || (files.length ? `同步文件: ${files.join(', ')}` : plugin ? `调用插件: ${plugin}` : title),
+		});
+		if (conversationId) this.addConversationMessage({
+			conversationId, senderId: actor, senderName: this.getWorkerTitle(actor), content: title, messageType: 'activity',
+			metadata: { sync: entry, ...(model ? { model } : {}), ...(nativeTurnId ? { nativeTurnId } : {}), ...(conversationTurnId ? { turnId: conversationTurnId } : {}), parentDelegationId },
 		});
 		this.scheduleSave();
 		return entry;
@@ -503,20 +492,20 @@ class FusionStore {
 		return this.getWorkerDefinition(id)?.title || id || 'Fusion';
 	}
 
-	buildSharedContextPromptBlock() {
-		const items = this.state.sharedContext;
+	buildSharedContextPromptBlock(conversationId) {
+		const items = this.state.sharedContext.filter((item) => !conversationId || !item.key.startsWith('result_'));
 		if (!items.length) return '';
 		const lines = [
-			'=== Fusion 共享上下文 (由 Codex gpt-6.2-sol 主控与其他模型同步) ===',
-			`工作目录: ${this.state.workspace}`,
+			'=== Fusion 共享上下文 ===',
+			`工作目录: ${this.state.chatRooms[conversationId]?.workspace || this.state.workspace}`,
 		];
-		if (this.state.orchestrator.currentPlan) {
+		if (!conversationId && this.state.orchestrator.currentPlan) {
 			lines.push(`当前总控计划: ${this.state.orchestrator.currentPlan}`);
 		}
 		for (const item of items.slice(0, 18)) {
 			lines.push(`- [${item.key}] ${item.title} (来源: ${item.author}): ${item.value}`);
 		}
-		const recentSync = this.state.syncLog.slice(0, 8);
+		const recentSync = this.state.syncLog.filter((e) => !conversationId || e.conversationId === conversationId).slice(0, 8);
 		if (recentSync.length > 0) {
 			lines.push('最近同步的文件修改与插件动态:');
 			for (const s of recentSync) {

@@ -4,6 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import FusionDesktopShell from '$lib/components/FusionDesktopShell.svelte';
+	import { canvasEnabled } from '$lib/fusionCanvasVisibility';
 	import WorkspaceShell from '$lib/components/workspace/WorkspaceShell.svelte';
 	import ExternalLinks from '$lib/components/ExternalLinks.svelte';
 	import { auth, type AuthBootstrap } from '$lib/api';
@@ -19,6 +20,13 @@
 		navigation_status?: 'ready' | 'confirmation_required' | 'profile_review_required';
 		local: boolean;
 	};
+
+	$effect(() => {
+		if (authenticationReady && fusionHost && $page.url.pathname === '/canvas' &&
+			(!$canvasEnabled || $page.url.searchParams.get('layout') !== 'workspace')) {
+			void goto('/conversations/new', { replaceState: true });
+		}
+	});
 
 	async function redirectToLogin(): Promise<void> {
 		const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
@@ -119,5 +127,5 @@
 {:else if fusionHost && $page.url.searchParams.get('layout') !== 'workspace'}
 	<FusionDesktopShell>{@render children()}</FusionDesktopShell>
 {:else}
-	<WorkspaceShell>{@render children()}</WorkspaceShell>
+	<WorkspaceShell canvasAvailable={!fusionHost || $canvasEnabled}>{@render children()}</WorkspaceShell>
 {/if}

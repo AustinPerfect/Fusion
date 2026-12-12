@@ -9,6 +9,7 @@
  * - Sync Codex file edits & Codex plugin calls to the Master Control Panel
  */
 import { spawn } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -17,12 +18,24 @@ import { getPrompt, listPrompts } from './prompt-library.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HUB_URL = process.env.FUSION_HUB_URL || 'http://127.0.0.1:8935';
 const SERVER_SCRIPT = path.join(__dirname, 'server.mjs');
+const callContext = new AsyncLocalStorage();
+const nativeId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+function codexThread(meta) {
+	let turn = meta?.['x-codex-turn-metadata'];
+	if (typeof turn === 'string') {
+		try { turn = JSON.parse(turn); }
+		catch { turn = null; }
+	}
+	return [meta?.threadId, meta?.thread_id, turn?.thread_id, turn?.threadId, turn?.session_id, process.env.CODEX_THREAD_ID].find((value) => typeof value === 'string' && nativeId.test(value));
+}
 
 async function ensureHubRunning() {
 	try {
 		const res = await fetch(`${HUB_URL}/api/health`, { signal: AbortSignal.timeout(1200) });
 		if (res.ok) return true;
 	} catch {}
+	if (process.env.FUSION_ORIGIN_RUN) throw new Error('本轮的 Fusion 服务暂不可用。');
 
 	// Auto-start fusion-hub daemon in background so Codex never hits connection refused
 	const child = spawn(process.execPath, [SERVER_SCRIPT], {
@@ -45,7 +58,11 @@ async function ensureHubRunning() {
 async function hubRequest(apiPath, options = {}) {
 	await ensureHubRunning();
 	const res = await fetch(`${HUB_URL}${apiPath}`, {
-		headers: { 'Content-Type': 'application/json' },
+		headers: {
+			'Content-Type': 'application/json',
+			...(process.env.FUSION_ORIGIN_RUN ? { 'X-Fusion-Origin-Run': process.env.FUSION_ORIGIN_RUN } : {}),
+			...(callContext.getStore() ? { 'X-Fusion-Codex-Thread': callContext.getStore() } : {}),
+		},
 		...options,
 	});
 	const text = await res.text();
@@ -65,7 +82,7 @@ const TOOLS = [
 	{
 		name: 'fusion_report_plan',
 		description:
-			'向 Fusion 中文主控制面板发布当前任务拆解与模型分配计划（在 Codex 对话中准备分配任务给 Antigravity、DeepSeek V4.1 Flash 或 Codex 执行节点前调用，让控制面板实时显示“分配了什么”）。',
+			'向 Fusion 中文主控制面板发布当前任务拆解与模型分配计划。派发前调用并参考返回的套餐余量建议，避免不必要的积分消耗。',
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -103,8 +120,8 @@ const TOOLS = [
 				},
 				effort: {
 					type: 'string',
-					enum: ['low', 'medium', 'high', 'xhigh', 'max'],
-					description: '为该子模型分配的推理等级（由主控 GPT 按任务难度动态指定）',
+					enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+					description: '为该子模型分配的推理等级（由主控 GPT 按任务难度动态指定；Codex 支持到 max/ultra/persistent）',
 				},
 			},
 			required: ['worker', 'prompt'],
@@ -127,7 +144,7 @@ const TOOLS = [
 							title: { type: 'string' },
 							prompt: { type: 'string' },
 							model: { type: 'string', description: '可选具体模型 ID（不传则用节点默认模型）' },
-							effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'], description: '为该子任务分配的推理等级' },
+							effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'], description: '为该子任务分配的推理等级' },
 								offerPrompts: { type: 'boolean', description: '可选。仅为有相应需要的子任务提供提示词，由执行模型决定是否用。' },
 						},
 						required: ['worker', 'prompt'],
@@ -371,7 +388,7 @@ async function handleToolCall(name, args = {}, meta = {}) {
 			method: 'POST',
 			body: JSON.stringify(args),
 		});
-		return `已同步分配计划到 Fusion 主控制面板 (${HUB_URL}/dashboard)。\n当前主控焦点: ${res.currentFocus}`;
+		return `已同步分配计划到 Fusion 主控制面板 (${HUB_URL}/dashboard)。\n当前主控焦点: ${res.currentFocus}` + (res.quotaAdvice ? '\n分工建议：' + res.quotaAdvice : '');
 	}
 
 	if (name === 'fusion_dispatch') {
@@ -523,6 +540,18 @@ function sendResponse(msg) {
 	process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
+if (process.argv[2] === '--lead-tool') {
+	const name = process.argv[3];
+	if (!process.env.FUSION_ORIGIN_RUN || !process.env.FUSION_HUB_URL
+		|| !['fusion_report_plan', 'fusion_dispatch', 'fusion_dispatch_parallel', 'fusion_shared_context', 'fusion_sync_event', 'fusion_status'].includes(name)) {
+		throw new Error('此入口仅供当前对话主控调用。');
+	}
+	let input = '';
+	for await (const part of process.stdin.setEncoding('utf8')) input += part;
+	const args = JSON.parse(input);
+	if (name === 'fusion_shared_context' && args.action === 'delete') throw new Error('不支持删除共享资料。');
+	process.stdout.write(await handleToolCall(name, args) + '\n');
+} else {
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', async (line) => {
 	const trimmed = line.trim();
@@ -564,7 +593,8 @@ rl.on('line', async (line) => {
 		}
 
 		if (method === 'tools/call') {
-			const text = await handleToolCall(params?.name, params?.arguments || {}, params?._meta || {});
+			const meta = params?._meta || {};
+			const text = await callContext.run(codexThread(meta), () => handleToolCall(params?.name, params?.arguments || {}, meta));
 			sendResponse({
 				jsonrpc: '2.0',
 				id,
@@ -593,3 +623,5 @@ rl.on('line', async (line) => {
 		}
 	}
 });
+
+}

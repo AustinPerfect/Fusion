@@ -62,7 +62,7 @@ function activeConversation(id) {
 
 export function canonicalConversation(id, config) {
 	const target = config.enabled && Object.hasOwn(config.sources, id) && config.sources[id];
-	return id !== 'conv-codex-main' && target && activeConversation(target) ? target : id;
+	return id !== 'conv-codex-main' && target && target !== 'conv-codex-main' && activeConversation(target) ? target : id;
 }
 
 export function conversationSources(id, config) {
@@ -74,7 +74,7 @@ export function conversationSources(id, config) {
 export function linkSettings(isBackground) {
 	const config = readConversationLinks();
 	const conversations = store.state.conversations
-		.filter((entry) => !entry.trashAt && !isBackground(entry))
+		.filter((entry) => entry.id !== 'conv-codex-main' && !entry.trashAt && !isBackground(entry))
 		.map((entry) => ({
 			id: entry.id, title: entry.title, source: entry.imported?.label || 'Fusion',
 			updatedAt: entry.updated_at, attachedTo: config.sources[entry.id] || null,
@@ -97,7 +97,7 @@ export function updateConversationLinks(body, isBackground) {
 			delete config.sources[sourceId];
 		} else {
 			const target = activeConversation(targetId);
-			if (!target || sourceId === targetId || isBackground(target)) {
+			if (!target || targetId === 'conv-codex-main' || sourceId === targetId || isBackground(target)) {
 				throw new ConversationLinkError(400, '请选择记录要显示在哪条对话里。');
 			}
 			if (config.sources[targetId] || Object.values(config.sources).includes(sourceId)) {

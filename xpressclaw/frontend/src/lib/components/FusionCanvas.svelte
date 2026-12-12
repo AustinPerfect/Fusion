@@ -1,17 +1,16 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
-	import { ChevronDown, File, GalleryHorizontalEnd, Grid3X3, Layers2, PanelRight, Scan } from '@lucide/svelte';
+	import { ChevronDown, File, Grid3X3, Layers2, PanelRight, Scan } from '@lucide/svelte';
 	import { subscribeLiveUpdates } from '$lib/liveUpdates';
 	import { loadComposerTarget, saveComposerTarget } from '$lib/composerDrafts';
 	import {
 		canvasJson, canvasSvg, clamp, colors, contentBounds, defaultSize, insertion,
 		makeStroke, rectFrom, runActive, snap, templates,
 	} from '$lib/fusion-canvas';
-	import type { CanvasAction, CanvasBoard, CanvasEdit, CanvasPointer, CanvasShape, DrawingTool, Point, Rect, ShapeKind } from '$lib/fusion-canvas';
+	import type { CanvasAction, CanvasBoard, CanvasEdit, CanvasShape, DrawingTool, Point, Rect, ShapeKind } from '$lib/fusion-canvas';
 	import FusionCanvasToolbar from './FusionCanvasToolbar.svelte';
 	import FusionCanvasScene from './FusionCanvasScene.svelte';
 	import FusionCanvasInspector from './FusionCanvasInspector.svelte';
-	import FusionSwarmPreview from './FusionSwarmPreview.svelte';
 
 	type Gesture =
 		| { mode: 'move'; pointer: number; start: Point; delta: Point; shapes: CanvasShape[]; target: string }
@@ -19,7 +18,6 @@
 		| { mode: 'mark'; pointer: number; start: Point; current: Point; previous: Set<string> }
 		| { mode: 'draw'; pointer: number; start: Point; current: Point; tool: DrawingTool; points: Point[] }
 		| { mode: 'pan'; pointer: number; client: Point; scroll: Point };
-	type InputPointer = Pick<CanvasPointer, 'name' | 'x' | 'y' | 'intent' | 'objectId'> & { id: string };
 	type Clipboard = { objects: CanvasBoard['objects']; links: CanvasBoard['links'] };
 
 	let { conversationId }: { conversationId: string } = $props();
@@ -40,13 +38,10 @@
 	let camera = $state<Rect>({ x: 0, y: 0, width: 0, height: 0 });
 	let gesture = $state<Gesture>();
 	let space = $state(false);
-	let showCursors = $state(true);
 	let snapping = $state(false);
 	let showGrid = $state(true);
 	let showPanel = $state(true);
-	let showSwarm = $state(false);
 	let tab = $state<'ai' | 'objects'>('ai');
-	let following = $state('');
 	let worker = $state('');
 	let prompt = $state('');
 	let scope = $state<'canvas' | 'selection'>('canvas');
@@ -58,26 +53,10 @@
 	let previousClick: { id: string; at: number } | undefined;
 	let clipboard: Clipboard | undefined;
 
-	let remotePointers = $state<CanvasPointer[]>([]);
-	let streamLimit = $state<number>();
-	let simulateCount = $state(0);
-	let session = '';
-	let simulationSession = '';
-	let presence: EventSource | undefined;
-	let presenceTimer: ReturnType<typeof setTimeout> | undefined;
-	let simulationTimer: ReturnType<typeof setInterval> | undefined;
-	let localSending = false;
-	let simulationSending = false;
-	let presenceDirty = false;
-	let simulationStart = 0;
-	const local = new Map<number, InputPointer>();
-
 	const selected = $derived(board?.objects.filter((item) => picked.has(item.id)) ?? []);
 	const selectedLink = $derived(board?.links.find((link) => link.id === pickedLink));
 	const canDelete = $derived(!!selectedLink || selected.some((item) => !item.locked));
 	const model = $derived(board?.models.find((entry) => entry.id === worker));
-	const pointerLimit = $derived(streamLimit ?? board?.pointerLimit ?? 160);
-	const visiblePointers = $derived(remotePointers.filter((pointer) => pointer.session !== session).slice(0, pointerLimit));
 	const drawnShapes = $derived.by(() => (board?.objects ?? []).map((item) => {
 		const motion = gesture;
 		if (motion?.mode === 'move') {
@@ -150,96 +129,16 @@
 		? submit('', { actions, clientId: crypto.randomUUID() })
 		: Promise.resolve(false);
 
-	function consumePointers(event: MessageEvent) {
-		const frame = JSON.parse(event.data) as { limit: number; pointers: CanvasPointer[] };
-		streamLimit = frame.limit;
-		remotePointers = frame.pointers;
-	}
-
-	async function publish(owner: string, pointers: InputPointer[], ending = false) {
-		const response = await fetch(endpoint + '/pointers', {
-			method: 'POST', headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ session: owner, pointers }), keepalive: ending,
-		}).catch(() => null);
-		return response?.ok ?? false;
-	}
-
-	function schedulePresence() {
-		presenceDirty = true;
-		if (presenceTimer || localSending || !mounted) return;
-		presenceTimer = setTimeout(async () => {
-			presenceTimer = undefined;
-			presenceDirty = false;
-			localSending = true;
-			await publish(session, [...local.values()].slice(0, pointerLimit));
-			localSending = false;
-			if (!mounted) void publish(session, [], true);
-			else if (presenceDirty) schedulePresence();
-		}, 65);
-	}
-
-	function clearNativePointer(event: PointerEvent) {
-		if (local.delete(event.pointerId)) schedulePresence();
-	}
-
-	async function simulationFrame() {
-		if (!simulateCount || simulationSending || !viewport) return;
-		const others = remotePointers.filter((pointer) => pointer.session !== simulationSession).length;
-		const count = Math.min(simulateCount, Math.max(0, pointerLimit - others));
-		const width = Math.min(visibleArea.width, board?.width ?? visibleArea.width);
-		const height = Math.min(visibleArea.height, board?.height ?? visibleArea.height);
-		if (!width || !height) return;
-		const columns = Math.max(1, Math.ceil(Math.sqrt(count * (width / height))));
-		const rows = Math.max(1, Math.ceil(count / columns));
-		const phase = (performance.now() - simulationStart) / 650;
-		const next = Array.from({ length: count }, (_, index): InputPointer => {
-			const harmonic = index * .73 + phase;
-			return {
-				id: 'pointer-' + (index + 1), name: '演练指针 ' + (index + 1), intent: 'move',
-				x: visibleArea.x + (index % columns + .5 + Math.sin(harmonic) * .32) * width / columns,
-				y: visibleArea.y + (Math.floor(index / columns) + .45 + Math.cos(harmonic) * .28) * height / rows,
-			};
-		});
-		simulationSending = true;
-		await publish(simulationSession, next);
-		simulationSending = false;
-		if (!simulateCount) void publish(simulationSession, [], true);
-	}
-
-	function setSimulation(count: number) {
-		clearInterval(simulationTimer);
-		simulationTimer = undefined;
-		simulateCount = clamp(count, 0, pointerLimit);
-		if (!simulateCount) { void publish(simulationSession, [], true); return; }
-		local.clear();
-		schedulePresence();
-		if (!showCursors) toggleCursors();
-		simulationStart = performance.now();
-		simulationTimer = setInterval(() => void simulationFrame(), 135);
-		void simulationFrame();
-	}
-
 	onMount(() => {
 		mounted = true;
-		session = crypto.randomUUID();
-		simulationSession = crypto.randomUUID();
-		showCursors = loadComposerTarget('fusion.canvas.cursors.' + conversationId) !== 'off';
 		snapping = loadComposerTarget(settingsKey + '.snap') === 'on';
 		showGrid = loadComposerTarget(settingsKey + '.grid') !== 'off';
 		void load();
 		const unsubscribe = subscribeLiveUpdates(['conversations', 'tasks'], load);
-		presence = new EventSource(endpoint + '/pointers');
-		presence.addEventListener('pointers', consumePointers);
 		return () => {
 			mounted = false;
 			latestRequest += 1;
 			unsubscribe();
-			presence?.close();
-			clearTimeout(presenceTimer);
-			clearInterval(simulationTimer);
-			simulateCount = 0;
-			if (local.size || localSending) void publish(session, [], true);
-			void publish(simulationSession, [], true);
 		};
 	});
 
@@ -258,7 +157,6 @@
 	});
 
 	function wheel(event: WheelEvent) {
-		following = '';
 		if (!event.ctrlKey && !event.metaKey) return;
 		event.preventDefault();
 		const bounds = viewport?.getBoundingClientRect();
@@ -285,19 +183,11 @@
 
 	function focusActivity(event: CanvasEdit) {
 		if (event.x != null && event.y != null) {
-			following = '';
 			center({ x: event.x, y: event.y });
 		}
 	}
 
-	$effect(() => {
-		const pointer = visiblePointers.find((row) => row.id === following);
-		if (pointer) center(pointer);
-		else if (following) following = '';
-	});
-
 	function fit(items = board?.objects ?? []) {
-		following = '';
 		if (!items.length) { reset(); return; }
 		const box = contentBounds(items);
 		zoom = clamp(Math.min(1.4, (camera.width - 64) / Math.max(1, box.width), (camera.height - 64) / Math.max(1, box.height)), .25, 2.4);
@@ -305,16 +195,9 @@
 	}
 
 	function reset() {
-		following = '';
 		zoom = 1;
 		viewport?.scrollTo(0, 0);
 		measure();
-	}
-
-	function toggleCursors() {
-		showCursors = !showCursors;
-		if (!showCursors) following = '';
-		saveComposerTarget('fusion.canvas.cursors.' + conversationId, showCursors ? 'on' : 'off');
 	}
 
 	function chooseTool(next: DrawingTool) {
@@ -394,9 +277,8 @@
 	}
 
 	function beginGesture(event: PointerEvent) {
-		if (!board || gesture || !(event.target instanceof Element) || !sheet?.contains(event.target)) return;
+		if (!event.isPrimary || !board || gesture || !(event.target instanceof Element) || !sheet?.contains(event.target)) return;
 		if (event.button !== 0 && event.button !== 1) return;
-		following = '';
 		const pointer = event.pointerId;
 		if (space || tool === 'hand' || event.button === 1) {
 			event.preventDefault();
@@ -479,7 +361,6 @@
 	}
 
 	function motionEnd(event: PointerEvent) {
-		if (event.pointerType !== 'mouse') clearNativePointer(event);
 		if (gesture?.pointer !== event.pointerId) return;
 		const current = gesture;
 		gesture = undefined;
@@ -519,15 +400,6 @@
 	function motionMove(event: PointerEvent) {
 		const point = drawPoint(event);
 		const current = gesture?.pointer === event.pointerId ? gesture : undefined;
-		const bounds = viewport?.getBoundingClientRect();
-		const inside = bounds && event.clientX >= bounds.left && event.clientX <= bounds.right
-			&& event.clientY >= bounds.top && event.clientY <= bounds.bottom;
-		if (!simulateCount && inside && (current || sheet?.contains(event.target as Node))) {
-			const target = (event.target as Element).closest?.('[data-shape-id]')?.getAttribute('data-shape-id');
-			const kind = current?.mode === 'draw' ? 'draw' : current?.mode === 'move' || current?.mode === 'size' ? 'move' : 'idle';
-			local.set(event.pointerId, { id: 'pointer-' + event.pointerId, name: '协作指针', x: point.x, y: point.y, intent: kind, objectId: target ?? undefined });
-			schedulePresence();
-		}
 		if (!current) return;
 		if (current.mode === 'pan') {
 			viewport?.scrollTo(current.scroll.x - event.clientX + current.client.x, current.scroll.y - event.clientY + current.client.y);
@@ -693,134 +565,112 @@
 	function minimapPoint(event: MouseEvent) {
 		if (!board) return;
 		const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect();
-		following = '';
 		center({ x: (event.clientX - bounds.left) / bounds.width * board.width, y: (event.clientY - bounds.top) / bounds.height * board.height });
 	}
 
-	function showDemo() {
-		setSimulation(0);
-		local.clear();
-		schedulePresence();
-		following = '';
-		showSwarm = true;
-	}
 </script>
 
 <section class="canvas-editor" aria-label="对话画布">
-	{#if showSwarm}
-		<header class="canvas-head">
-			<h2>网页搭建演示</h2>
-			<button type="button" class="fusion-toolbar-button" onclick={() => (showSwarm = false)}>返回画布</button>
-		</header>
-		<FusionSwarmPreview />
-	{:else}
-		<header class="canvas-head">
-			<div class="canvas-title"><Scan size={16} /><h2>对话画布</h2></div>
-			<div class="canvas-actions">
-				<details class="canvas-menu">
-					<summary><Layers2 size={14} />模板<ChevronDown size={12} /></summary>
-					<div class="menu-items">
-						{#each templates as template (template.name)}
-							<button type="button" disabled={!board || busy} onclick={(event) => {
-								const menu = event.currentTarget.closest('details');
-								if (menu) menu.open = false;
-								void insertTemplate(template);
-							}}>{template.name}</button>
-						{/each}
-					</div>
-				</details>
-				<details class="canvas-menu">
-					<summary><File size={14} />文件<ChevronDown size={12} /></summary>
-					<div class="menu-items">
-						<button type="button" disabled={!board || busy} onclick={() => importField?.click()}>导入画布 JSON</button>
-						<button type="button" disabled={!board?.objects.length} onclick={() => download('json')}>导出画布 JSON</button>
-						<button type="button" disabled={!board?.objects.length} onclick={() => download('svg')}>导出 SVG</button>
-					</div>
-				</details>
-				<input type="file" bind:this={importField} accept=".json,application/json" aria-label="选择画布 JSON" hidden onchange={importBoard} />
-				<button type="button" class="canvas-head-button" aria-label="网页搭建演示" title="网页搭建演示" onclick={showDemo}><GalleryHorizontalEnd size={15} /><span>网页演示</span></button>
-				<button type="button" class="canvas-head-button panel-button" aria-label="画布侧栏" aria-expanded={showPanel} title="显示或隐藏画布侧栏" onclick={() => (showPanel = !showPanel)}>
-					<PanelRight size={16} />
-				</button>
-			</div>
-		</header>
-		<div class="canvas-top-tools">
-			<FusionCanvasToolbar {tool} {zoom} canUndo={Boolean(board?.canUndo) && !busy} canRedo={Boolean(board?.canRedo) && !busy}
-				canDelete={canDelete && !busy} onTool={chooseTool} onZoom={(delta) => setZoom(zoom + delta)}
-				onFit={() => fit()} onReset={reset} onHistory={history} onDelete={removeSelection} />
-			<div class="view-switches" role="group" aria-label="对齐辅助">
-				<button type="button" class="canvas-head-button" aria-pressed={showGrid} aria-label="显示网格" title="显示网格" onclick={() => {
-					showGrid = !showGrid;
-					saveComposerTarget(settingsKey + '.grid', showGrid ? 'on' : 'off');
-				}}><Grid3X3 size={14} /></button>
-				<button type="button" class="canvas-head-button" aria-pressed={snapping} onclick={() => {
-					snapping = !snapping;
-					saveComposerTarget(settingsKey + '.snap', snapping ? 'on' : 'off');
-				}}>吸附</button>
-			</div>
+	<header class="canvas-head">
+		<div class="canvas-title"><Scan size={16} /><h2>对话画布</h2></div>
+		<div class="canvas-actions">
+			<details class="canvas-menu">
+				<summary><Layers2 size={14} />模板<ChevronDown size={12} /></summary>
+				<div class="menu-items">
+					{#each templates as template (template.name)}
+						<button type="button" disabled={!board || busy} onclick={(event) => {
+							const menu = event.currentTarget.closest('details');
+							if (menu) menu.open = false;
+							void insertTemplate(template);
+						}}>{template.name}</button>
+					{/each}
+				</div>
+			</details>
+			<details class="canvas-menu">
+				<summary><File size={14} />文件<ChevronDown size={12} /></summary>
+				<div class="menu-items">
+					<button type="button" disabled={!board || busy} onclick={() => importField?.click()}>导入画布 JSON</button>
+					<button type="button" disabled={!board?.objects.length} onclick={() => download('json')}>导出画布 JSON</button>
+					<button type="button" disabled={!board?.objects.length} onclick={() => download('svg')}>导出 SVG</button>
+				</div>
+			</details>
+			<input type="file" bind:this={importField} accept=".json,application/json" aria-label="选择画布 JSON" hidden onchange={importBoard} />
+			<button type="button" class="canvas-head-button panel-button" aria-label="画布侧栏" aria-expanded={showPanel} title="显示或隐藏画布侧栏" onclick={() => (showPanel = !showPanel)}>
+				<PanelRight size={16} />
+			</button>
 		</div>
-		{#if error}<p class="canvas-error" role="alert">{error}</p>{/if}
-		{#if !board}
-			<p class="canvas-empty">{error ? '暂时无法打开画布。' : '正在打开画布…'}</p>
-		{:else}
-			<div class="canvas-body">
-				<div class="canvas-workspace">
-					<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The graphics editor has its own keyboard shortcuts.) -->
-					<div class="canvas-viewport" role="application" aria-label="画布视图" tabindex="0" bind:this={viewport}
-						onpointerdown={beginGesture} onpointermove={motionMove} onpointerup={motionEnd}
-						onpointerleave={clearNativePointer} onlostpointercapture={(event) => { if (gesture?.pointer === event.pointerId) gesture = undefined; }}
-						onpointercancel={(event) => { clearNativePointer(event); if (gesture?.pointer === event.pointerId) gesture = undefined; }}
-						onkeydown={keyboard} onkeyup={(event) => { if (event.key === ' ') space = false; }}
-						onfocusout={(event) => { if (!viewport?.contains(event.relatedTarget as Node)) space = false; }} onscroll={measure}>
-						<div class="canvas-extent" style:width={board.width * zoom + 'px'} style:height={board.height * zoom + 'px'}>
-							<div class="canvas-sheet" bind:this={sheet} class:grid={showGrid} class:panning={space || tool === 'hand'}
-								class:in-motion={gesture?.mode === 'pan' || gesture?.mode === 'move'}
-								style:width={board.width + 'px'} style:height={board.height + 'px'} style:transform={'scale(' + zoom + ')'} data-tool={tool}>
-								<FusionCanvasScene width={board.width} height={board.height} shapes={drawnShapes} links={board.links} {picked} {pickedLink}
-									{connectFrom} pointers={showCursors ? visiblePointers : []} {following}
-									preview={drawing} {marquee} locked={busy} onKeyboardPick={keyboardPick} />
-								{#if !board.objects.length && !gesture}
-									<div class="canvas-empty-hint">
-										<strong>从第一笔开始</strong>
-										<p>选一个工具绘制，或从模板插入流程图、分镜和网页线框。</p>
-									</div>
-								{/if}
-							</div>
+	</header>
+	<div class="canvas-top-tools">
+		<FusionCanvasToolbar {tool} {zoom} canUndo={Boolean(board?.canUndo) && !busy} canRedo={Boolean(board?.canRedo) && !busy}
+			canDelete={canDelete && !busy} onTool={chooseTool} onZoom={(delta) => setZoom(zoom + delta)}
+			onFit={() => fit()} onReset={reset} onHistory={history} onDelete={removeSelection} />
+		<div class="view-switches" role="group" aria-label="对齐辅助">
+			<button type="button" class="canvas-head-button" aria-pressed={showGrid} aria-label="显示网格" title="显示网格" onclick={() => {
+				showGrid = !showGrid;
+				saveComposerTarget(settingsKey + '.grid', showGrid ? 'on' : 'off');
+			}}><Grid3X3 size={14} /></button>
+			<button type="button" class="canvas-head-button" aria-pressed={snapping} onclick={() => {
+				snapping = !snapping;
+				saveComposerTarget(settingsKey + '.snap', snapping ? 'on' : 'off');
+			}}>吸附</button>
+		</div>
+	</div>
+	{#if error}<p class="canvas-error" role="alert">{error}</p>{/if}
+	{#if !board}
+		<p class="canvas-empty">{error ? '暂时无法打开画布。' : '正在打开画布…'}</p>
+	{:else}
+		<div class="canvas-body">
+			<div class="canvas-workspace">
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (The graphics editor has its own keyboard shortcuts.) -->
+				<div class="canvas-viewport" role="application" aria-label="画布视图" tabindex="0" bind:this={viewport}
+					onpointerdown={beginGesture} onpointermove={motionMove} onpointerup={motionEnd}
+					onlostpointercapture={(event) => { if (gesture?.pointer === event.pointerId) gesture = undefined; }}
+					onpointercancel={(event) => { if (gesture?.pointer === event.pointerId) gesture = undefined; }}
+					onkeydown={keyboard} onkeyup={(event) => { if (event.key === ' ') space = false; }}
+					onfocusout={(event) => { if (!viewport?.contains(event.relatedTarget as Node)) space = false; }} onscroll={measure}>
+					<div class="canvas-extent" style:width={board.width * zoom + 'px'} style:height={board.height * zoom + 'px'}>
+						<div class="canvas-sheet" bind:this={sheet} class:grid={showGrid} class:panning={space || tool === 'hand'}
+							class:in-motion={gesture?.mode === 'pan' || gesture?.mode === 'move'}
+							style:width={board.width + 'px'} style:height={board.height + 'px'} style:transform={'scale(' + zoom + ')'} data-tool={tool}>
+							<FusionCanvasScene width={board.width} height={board.height} shapes={drawnShapes} links={board.links} {picked} {pickedLink}
+								{connectFrom}
+								preview={drawing} {marquee} locked={busy} onKeyboardPick={keyboardPick} />
+							{#if !board.objects.length && !gesture}
+								<div class="canvas-empty-hint">
+									<strong>从第一笔开始</strong>
+									<p>选一个工具绘制，或从模板插入流程图、分镜和网页线框。</p>
+								</div>
+							{/if}
 						</div>
 					</div>
-					<button class="minimap" type="button" aria-label="画布小地图" title="点击定位画布"
-						onclick={(event) => event.detail ? minimapPoint(event) : fit()}>
-						<svg viewBox={'0 0 ' + board.width + ' ' + board.height} aria-hidden="true">
-							{#each board.objects as item (item.id)}
-								<rect x={item.x} y={item.y} width={Math.max(6, item.width)} height={Math.max(6, item.height)}
-									fill={(colors[item.tone] ?? colors.slate).line} opacity={item.kind === 'frame' ? .24 : .55} />
-							{/each}
-							<rect x={visibleArea.x} y={visibleArea.y} width={Math.min(board.width, visibleArea.width)}
-								height={Math.min(board.height, visibleArea.height)} class="map-viewport" stroke-width="18" fill="transparent" />
-						</svg>
-					</button>
-					<footer class="canvas-status">
-						<span>{board.objects.length} 个对象 · {board.links.length} 条连线{picked.size ? ' · 已选 ' + picked.size : ''}</span>
-						{#if connectFrom}
-							<span class="connect-hint">选择连线终点</span>
-						{:else}
-							<button type="button" class="status-pointers" onclick={() => { showPanel = true; tab = 'ai'; }}>
-								{visiblePointers.length} / {pointerLimit} 指针
-							</button>
-						{/if}
-					</footer>
 				</div>
-				{#if showPanel}
-					<FusionCanvasInspector bind:this={inspector} {board} {tab} {selected} chosenLink={selectedLink} {busy}
-						pointers={visiblePointers} {pointerLimit} {following} simulation={simulateCount > 0} {showCursors}
-						bind:worker bind:prompt bind:scope
-						onTab={(value) => (tab = value)} onApply={(actions) => void edit(actions)} onChoose={chooseLayer}
-						onCenter={focusActivity} onDuplicate={() => void duplicate()} onFitSelection={() => fit(selected)} onFollow={(id) => (following = id)}
-						onSimulate={setSimulation} onToggleCursors={toggleCursors} onDraw={() => void requestDrawing()}
-						onCancel={(id) => void submit('/runs/' + encodeURIComponent(id) + '/cancel', {})} />
-				{/if}
+				<button class="minimap" type="button" aria-label="画布小地图" title="点击定位画布"
+					onclick={(event) => event.detail ? minimapPoint(event) : fit()}>
+					<svg viewBox={'0 0 ' + board.width + ' ' + board.height} aria-hidden="true">
+						{#each board.objects as item (item.id)}
+							<rect x={item.x} y={item.y} width={Math.max(6, item.width)} height={Math.max(6, item.height)}
+								fill={(colors[item.tone] ?? colors.slate).line} opacity={item.kind === 'frame' ? .24 : .55} />
+						{/each}
+						<rect x={visibleArea.x} y={visibleArea.y} width={Math.min(board.width, visibleArea.width)}
+							height={Math.min(board.height, visibleArea.height)} class="map-viewport" stroke-width="18" fill="transparent" />
+					</svg>
+				</button>
+				<footer class="canvas-status">
+					<span>{board.objects.length} 个对象 · {board.links.length} 条连线{picked.size ? ' · 已选 ' + picked.size : ''}</span>
+					{#if connectFrom}
+						<span class="connect-hint">选择连线终点</span>
+					{/if}
+				</footer>
 			</div>
-		{/if}
+			{#if showPanel}
+				<FusionCanvasInspector bind:this={inspector} {board} {tab} {selected} chosenLink={selectedLink} {busy}
+					bind:worker bind:prompt bind:scope
+					onTab={(value) => (tab = value)} onApply={(actions) => void edit(actions)} onChoose={chooseLayer}
+					onCenter={focusActivity} onDuplicate={() => void duplicate()} onFitSelection={() => fit(selected)}
+					onDraw={() => void requestDrawing()}
+					onCancel={(id) => void submit('/runs/' + encodeURIComponent(id) + '/cancel', {})} />
+			{/if}
+		</div>
 	{/if}
 </section>
 
@@ -860,7 +710,7 @@
 	.minimap { position: absolute; bottom: 42px; right: 13px; width: 114px; aspect-ratio: 1.5; padding: 0; background: hsl(var(--card) / .95); border: 1px solid hsl(var(--border)); border-radius: 7px; overflow: hidden; box-shadow: 0 2px 10px #14253d17; }
 	.map-viewport { stroke: hsl(var(--ring)); }
 	.canvas-status { min-height: 29px; padding: 4px 12px; border-top: 1px solid hsl(var(--border)); color: hsl(var(--muted-foreground)); font-size: 11px; font-variant-numeric: tabular-nums; }
-	.status-pointers:hover, .connect-hint { color: hsl(var(--primary)); }
+	.connect-hint { color: hsl(var(--primary)); }
 	@media (max-width: 790px) {
 		.canvas-body { flex-direction: column; }
 		.canvas-workspace { min-height: 154px; }
@@ -868,7 +718,6 @@
 	@media (max-width: 560px) {
 		.canvas-head, .canvas-top-tools { padding-inline: 8px; }
 		.canvas-top-tools { flex-wrap: wrap; }
-		.canvas-head-button span { display: none; }
 		.minimap { width: 78px; right: 8px; }
 	}
 </style>

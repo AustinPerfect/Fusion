@@ -4,8 +4,8 @@ import { listAvailablePrimaryModels } from './codex-catalog.mjs';
 import { store, WORKER_DEFINITIONS } from './state.mjs';
 
 const run = promisify(execFile);
-const levels = ['low', 'medium', 'high', 'xhigh', 'max'];
-const codexLevels = levels.slice(0, 4);
+const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+const codexLevels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 const workerNames = {
 	'codex-worker': 'Codex',
 	antigravity: 'Antigravity',
@@ -18,7 +18,9 @@ const defaults = {
 };
 
 function option(id, label, supported = levels, defaultEffort = 'medium') {
-	const efforts = levels.filter((level) => supported.includes(level));
+	const known = levels.filter((level) => supported.includes(level));
+	const extra = supported.filter((level) => typeof level === 'string' && level && !known.includes(level));
+	const efforts = [...known, ...extra];
 	return { id, label, efforts, defaultEffort: efforts.includes(defaultEffort) ? defaultEffort : efforts[0] ?? null };
 }
 
@@ -103,6 +105,6 @@ export function validateWorkerSelection(input) {
 	if (!Object.hasOwn(workerNames, worker)) throw new Error('请选择有效的执行节点。');
 	const choice = cachedOptions(worker)?.find((entry) => entry.id === model);
 	if (!choice) throw new Error('该模型不在当前节点的模型目录中。请刷新后重试。');
-	if (effort != null && !choice.efforts.includes(effort)) throw new Error('所选模型不支持此推理档位。');
-	return { worker, model, effort: effort ?? choice.defaultEffort };
+	if (effort != null && effort !== 'auto' && !choice.efforts.includes(effort)) throw new Error('所选模型不支持此推理档位。');
+	return { worker, model, effort: effort === 'auto' ? 'auto' : (effort ?? choice.defaultEffort) };
 }

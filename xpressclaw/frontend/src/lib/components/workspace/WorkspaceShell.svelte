@@ -48,7 +48,7 @@
 	import WorkspaceCanvas from '$lib/components/canvas/WorkspaceCanvas.svelte';
 	import type { WorkspaceViewMode } from '$lib/canvas';
 
-	let { children }: { children: Snippet } = $props();
+	let { children, canvasAvailable = true }: { children: Snippet; canvasAvailable?: boolean } = $props();
 	type WorkspaceContextMenu =
 		| { kind: 'project'; agent: Agent; x: number; y: number }
 		| { kind: 'tab'; paneId: string; tab: WorkspaceTab; x: number; y: number };
@@ -205,7 +205,15 @@
 		[...new Map([...taskList, ...sidebarTaskList, ...Object.values(tabTaskLookup)].map((task) => [task.id, task])).values()]
 	);
 
+	$effect(() => {
+		if (!canvasAvailable && workspaceMode === 'canvas') {
+			setWorkspaceMode('tabs');
+			canvasMounted = false;
+		}
+	});
+
 	function setWorkspaceMode(mode: WorkspaceViewMode) {
+		if (mode === 'canvas' && !canvasAvailable) return;
 		workspaceMode = mode;
 		if (mode === 'canvas') canvasMounted = true;
 		try {
@@ -1383,7 +1391,7 @@
 			}
 			sidebarCollapsed = localStorage.getItem('xpressclaw.sidebar.collapsed') === 'true';
 			const savedMode = workspaceStateStorage().getItem(VIEW_MODE_STORAGE_KEY);
-			if (savedMode === 'canvas' || currentRoute() === '/canvas') {
+			if (canvasAvailable && (savedMode === 'canvas' || currentRoute() === '/canvas')) {
 				workspaceMode = 'canvas';
 				canvasMounted = true;
 			}
@@ -1464,16 +1472,18 @@
 			<div class="flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto px-1.5 py-2">
 				<a href="/dashboard" class="mb-1 flex h-9 w-9 items-center justify-center rounded-lg bg-primary text-xs font-semibold text-primary-foreground" title="主控制面板">控</a>
 				<a href="/" class="mb-1 flex h-8 w-9 items-center justify-center rounded-lg border border-border/70 text-base text-muted-foreground hover:bg-accent hover:text-foreground" title="快捷派发">+</a>
-				<button
-					type="button"
-					onclick={() => setWorkspaceMode(workspaceMode === 'canvas' ? 'tabs' : 'canvas')}
-					data-workspace-mode-compact
-					aria-label={workspaceMode === 'canvas' ? '切换到标签页视图' : '切换到画布视图'}
-					title={workspaceMode === 'canvas' ? '画布视图（点击切换标签页）' : '标签页视图（点击切换画布）'}
-					class="mb-2 flex h-8 w-9 items-center justify-center rounded-lg border text-xs transition-colors {workspaceMode === 'canvas' ? 'border-primary/40 bg-primary/15 text-primary' : 'border-border/70 text-muted-foreground hover:bg-accent hover:text-foreground'}"
-				>
-					<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7" height="6" rx="1.5" /><rect x="14" y="4" width="7" height="6" rx="1.5" /><rect x="14" y="14" width="7" height="6" rx="1.5" /><path stroke-linecap="round" d="M10 7h4M10 7c2 0 2 10 4 10" /></svg>
-				</button>
+				{#if canvasAvailable}
+					<button
+						type="button"
+						onclick={() => setWorkspaceMode(workspaceMode === 'canvas' ? 'tabs' : 'canvas')}
+						data-workspace-mode-compact
+						aria-label={workspaceMode === 'canvas' ? '切换到标签页视图' : '切换到画布视图'}
+						title={workspaceMode === 'canvas' ? '画布视图（点击切换标签页）' : '标签页视图（点击切换画布）'}
+						class="mb-2 flex h-8 w-9 items-center justify-center rounded-lg border text-xs transition-colors {workspaceMode === 'canvas' ? 'border-primary/40 bg-primary/15 text-primary' : 'border-border/70 text-muted-foreground hover:bg-accent hover:text-foreground'}"
+					>
+						<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7" height="6" rx="1.5" /><rect x="14" y="4" width="7" height="6" rx="1.5" /><rect x="14" y="14" width="7" height="6" rx="1.5" /><path stroke-linecap="round" d="M10 7h4M10 7c2 0 2 10 4 10" /></svg>
+					</button>
+				{/if}
 				{#if sidebarCategory === 'tasks'}
 					<SidebarTasks {projectList} {conversationList} {agentList} taskList={sidebarTaskList} activeTaskId={focusedTaskId} compact />
 				{:else if sidebarCategory === 'automations'}
@@ -1495,24 +1505,26 @@
 					</a>
 				</div>
 
-				<div data-workspace-mode-toggle role="group" aria-label="工作区视图模式" class="mb-3 grid grid-cols-2 rounded-lg border border-border/70 bg-[hsl(var(--field))] p-0.5 text-[11px]">
-					<button
-						type="button"
-						onclick={() => setWorkspaceMode('tabs')}
-						aria-pressed={workspaceMode === 'tabs'}
-						class="rounded-md px-2 py-1 font-medium transition-all {workspaceMode === 'tabs' ? 'bg-card text-foreground shadow-[var(--shadow-control)]' : 'text-muted-foreground hover:text-foreground'}"
-					>
-						标签页
-					</button>
-					<button
-						type="button"
-						onclick={() => setWorkspaceMode('canvas')}
-						aria-pressed={workspaceMode === 'canvas'}
-						class="rounded-md px-2 py-1 font-medium transition-all {workspaceMode === 'canvas' ? 'bg-card text-foreground shadow-[var(--shadow-control)]' : 'text-muted-foreground hover:text-foreground'}"
-					>
-						协作画布
-					</button>
-				</div>
+				{#if canvasAvailable}
+					<div data-workspace-mode-toggle role="group" aria-label="工作区视图模式" class="mb-3 grid grid-cols-2 rounded-lg border border-border/70 bg-[hsl(var(--field))] p-0.5 text-[11px]">
+						<button
+							type="button"
+							onclick={() => setWorkspaceMode('tabs')}
+							aria-pressed={workspaceMode === 'tabs'}
+							class="rounded-md px-2 py-1 font-medium transition-all {workspaceMode === 'tabs' ? 'bg-card text-foreground shadow-[var(--shadow-control)]' : 'text-muted-foreground hover:text-foreground'}"
+						>
+							标签页
+						</button>
+						<button
+							type="button"
+							onclick={() => setWorkspaceMode('canvas')}
+							aria-pressed={workspaceMode === 'canvas'}
+							class="rounded-md px-2 py-1 font-medium transition-all {workspaceMode === 'canvas' ? 'bg-card text-foreground shadow-[var(--shadow-control)]' : 'text-muted-foreground hover:text-foreground'}"
+						>
+							协作画布
+						</button>
+					</div>
+				{/if}
 
 				{#if sidebarCategory === 'tasks'}
 					<SidebarTasks {projectList} {conversationList} {agentList} taskList={sidebarTaskList} activeTaskId={focusedTaskId} />
@@ -1570,15 +1582,17 @@
 					<div class="truncate text-[10px] text-muted-foreground">{focusedProject.conversation_count} conversations · {focusedProject.agent_ids.length} Agents</div>
 				{/if}
 			</div>
-			<button
-				type="button"
-				onclick={() => setWorkspaceMode(workspaceMode === 'canvas' ? 'tabs' : 'canvas')}
-				aria-label={workspaceMode === 'canvas' ? 'Switch to Tabs view' : 'Switch to Canvas view'}
-				title={workspaceMode === 'canvas' ? 'Switch to Tabs view' : 'Switch to Canvas view'}
-				class="flex h-10 shrink-0 items-center justify-center rounded-lg border px-2.5 text-xs font-medium {workspaceMode === 'canvas' ? 'border-primary/40 bg-primary/15 text-primary' : 'border-border text-muted-foreground hover:bg-accent'}"
-			>
-				{workspaceMode === 'canvas' ? 'Tabs' : 'Canvas'}
-			</button>
+			{#if canvasAvailable}
+				<button
+					type="button"
+					onclick={() => setWorkspaceMode(workspaceMode === 'canvas' ? 'tabs' : 'canvas')}
+					aria-label={workspaceMode === 'canvas' ? 'Switch to Tabs view' : 'Switch to Canvas view'}
+					title={workspaceMode === 'canvas' ? 'Switch to Tabs view' : 'Switch to Canvas view'}
+					class="flex h-10 shrink-0 items-center justify-center rounded-lg border px-2.5 text-xs font-medium {workspaceMode === 'canvas' ? 'border-primary/40 bg-primary/15 text-primary' : 'border-border text-muted-foreground hover:bg-accent'}"
+				>
+					{workspaceMode === 'canvas' ? 'Tabs' : 'Canvas'}
+				</button>
+			{/if}
 			<a href="/" aria-label="New work" class="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-primary text-lg text-primary-foreground">+</a>
 		</div>
 

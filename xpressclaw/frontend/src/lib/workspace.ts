@@ -132,7 +132,7 @@ export function describeWorkspacePath(route: string): Omit<WorkspaceTab, 'id' | 
 	if (pathname === '/projects') return { path: route, kind: 'projects', title: '项目', resourceId: null };
 	if (pathname.startsWith('/projects/')) return { path: route, kind: 'project', title: '项目详情', resourceId: decodeURIComponent(pathname.slice('/projects/'.length)) };
 	if (pathname === '/conversations') return { path: route, kind: 'projects', title: '对话流', resourceId: null };
-	if (pathname.startsWith('/conversations/')) return { path: route, kind: 'conversation', title: '协作对话', resourceId: decodeURIComponent(pathname.slice('/conversations/'.length)) };
+	if (pathname.startsWith('/conversations/')) return { path: route, kind: 'conversation', title: '对话', resourceId: decodeURIComponent(pathname.slice('/conversations/'.length)) };
 	if (pathname === '/agents') return { path: route, kind: 'agents', title: '模型节点', resourceId: null };
 	if (pathname.startsWith('/agents/')) return { path: route, kind: 'agent', title: '节点详情', resourceId: decodeURIComponent(pathname.slice('/agents/'.length)) };
 	if (pathname === '/tasks') return { path: route, kind: 'tasks', title: '任务列表', resourceId: null };

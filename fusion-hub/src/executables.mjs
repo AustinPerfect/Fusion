@@ -20,3 +20,6 @@ export const executables = {
 	agy: executable('agy', process.env.FUSION_AGY_BIN, path.join(os.homedir(), '.local/bin/agy')),
 	doubao: executable('doubao', process.env.FUSION_DOUBAO_BIN, '/opt/homebrew/bin/doubao'),
 };
+
+const desktopCodex = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
+export const appServerCodex = process.env.FUSION_CODEX_BIN || !fs.existsSync(desktopCodex) ? executables.codex : desktopCodex;

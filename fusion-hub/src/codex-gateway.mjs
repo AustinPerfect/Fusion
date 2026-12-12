@@ -2,6 +2,8 @@ import http from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { buildUpstreamUrl, decodeBodyBuffer, HOP_BY_HOP_HEADERS, readRawBody } from './codex-http.mjs';
+import { catalogFromLegacyHub } from './codex-catalog.mjs';
+import { createHash } from 'node:crypto';
 
 const port = Number(process.env.FUSION_CODEX_GATEWAY_PORT || 8937);
 const hub = 'http://127.0.0.1:' + Number(process.env.FUSION_PORT || 8935);
@@ -35,9 +37,11 @@ async function relay(req, res, url) {
 	headers.set('accept-encoding', 'identity');
 	const started = hubReady(signal);
 	const method = req.method || 'GET';
+	const catalog = method === 'GET' && /^\/codex-proxy\/(?:v1\/)?models$/.test(url.pathname);
+	if (catalog) headers.delete('if-none-match');
 	const body = ['GET', 'HEAD'].includes(method) ? undefined : await readRawBody(req);
 	if (signal.aborted) return;
-	const options = { method, headers, body, signal, redirect: 'manual' };
+	const options = { method, headers, body, signal: catalog ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : signal, redirect: 'manual' };
 	let upstream;
 	if (await started) {
 		try {
@@ -59,6 +63,12 @@ async function relay(req, res, url) {
 		}
 		headers.delete('x-fusion-run');
 		upstream = await fetch(buildUpstreamUrl(url.pathname, url.search), options);
+	}
+	if (catalog && !direct && upstream.ok) {
+		const payload = JSON.stringify(catalogFromLegacyHub(await upstream.json()));
+		res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'private, no-cache',
+			'ETag': '"' + createHash('sha256').update(payload).digest('hex') + '"' });
+		return res.end(payload);
 	}
 	const outgoing = {};
 	for (const [name, value] of upstream.headers) {

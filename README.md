@@ -1,21 +1,45 @@
-# Fusion Jupiter
+# Fusion Mars
 
-Fusion 是本机多模型协作工作台。它把 Codex、Antigravity 和豆包 CLI 的对话与工具操作放进统一界面，自动根据模型特长分配模型，**省钱，高效，好用**。按项目整理，并且支持画布+多鼠标（此版本所会有很多bug）
+Fusion 是本机多模型协作工作台。一个任务只发一次，Codex、Antigravity 和豆包 CLI 的回复、命令和文件改动都能回到发起任务的对话。可以先接入 Codex，用熟悉的模型处理一个真实任务，再接入其他节点。
+
+**[下载 macOS 版](https://github.com/AustinPerfect/Fusion/releases/latest)** · [从源码启动](#从源码安装和启动)
+
+试一个任务：把发布页截图发进对话，请 Codex 检查发布流程，让 Antigravity 核对窄屏布局，再请 DeepSeek 提出文案修改。打开每个节点的执行记录，核对它实际做了什么。
 
 - 对话中直接显示可获取的命令、文件、网页、浏览器及插件活动。
 - 读取 Codex、Claude Code 与 Antigravity 的本机项目目录，优先保留供应方的对话归属，再按工作目录归类。
 - 通过豆包 CLI 的只读列表和导出命令同步历史。Fusion 使用已知工作目录和配置映射自动归类，其余对话可在「未归类」里分配项目。
-- 画布支持形状、笔迹、连线、图层、选区交给模型和最多 160 个画布内指针。指针状态由 Fusion 在画布内同步。
+- 画布默认隐藏。如需查看旧画布，在「设置」中打开「显示画布」，再回到原对话。关闭入口会保留已有内容。
 
 [模型分工规则](AGENTS.md#模型自动分工) · [贡献指南](CONTRIBUTING.md) · [安全问题报告](SECURITY.md) · [GPL-3.0 许可](LICENSE)
 
 ## 版本路线
 
-Earth → Mars → **Jupiter** → Saturn
+Earth → **Mars** → Jupiter → Saturn
 
-当前版本为 **Jupiter（0.6.1）**。[下载与更新说明](https://github.com/AustinPerfect/Fusion/releases/tag/jupiter-0.6.1)
+当前版本为 [Mars 0.7.0](https://github.com/AustinPerfect/Fusion/releases/tag/mars-0.7.0)。[查看与 Jupiter 0.6.1 的代码差异](https://github.com/AustinPerfect/Fusion/compare/jupiter-0.6.1...mars-0.7.0)。
+
+## 从普通对话开始
+
+启动后直接打开[新建对话](http://127.0.0.1:8935/conversations/new)。在输入框下方选择主控、模型和推理档位。第一条消息的选择只用于这条对话。按 Enter 发送，Shift + Enter 换行。用加号、粘贴或拖放添加图片。当前豆包 CLI 只接收文字。
+
+默认 Codex 主控会根据任务和项目规则判断是否需要分工。可以展开模型名旁边的活动，核对实际执行过的命令和文件操作。顶部「改动」可查看当前项目的 Git 差异，也可把指定文件的检查请求填入输入框，确认后再发出。
+
+[旧任务记录](http://127.0.0.1:8935/conversations/conv-codex-main?archive=1)保留为只读。早期任务只有在能确认唯一来源时才会归入原对话。遇到原生会话占用，只有确认本轮尚未执行时才会用最近上下文在 Fusion 内续接，并标记该轮的保存位置。
+
+## 查看额度与积分
+
+在侧栏或对话输入框下方点「额度与积分」。GPT 一栏显示 Codex 套餐的剩余额度、重置时间和可用积分，Gemini 一栏只显示 Antigravity 返回的 Gemini 模型组。时间按本机时区显示。积分到期日与套餐重置时间分开显示，服务未返回的数据会标明未知。点击刷新可以重新查询。后台标签页会暂停轮询。
+
+- Fusion 在本机通过 [Codex App Server](https://learn.chatgpt.com/docs/app-server) 的 `account/rateLimits/read` 和 [Antigravity CLI](https://antigravity.google/docs/cli/commands/usage/) 的 `agy usage --json` 只读查询。需要对应的已登录客户端。没有读数时会说明原因，不用 CLI 安装状态推算用量。
+- 套餐和积分分别判断。5 小时或周套餐用完时，有可用积分仍可使用 GPT。只有确认套餐和积分均不可用，或服务明确限制消费，才会基于额度避开 GPT。低余额或读数未知不会触发强制切换。分工提示不含账号标识和具体积分余额。
+- 输入框下方和「额度与积分」里都有「智能检测」开关，默认关闭，设置保存在当前浏览器或应用内。打开后，新对话和已有对话都可逐轮选模型。Fusion 在本地按文字特征、附件和可用额度判断，翻译、润色、总结等轻量纯文字任务优先用 DeepSeek，图片避开只支持文字的豆包 CLI。发送前可在输入框内看到选中的模型。
+- 点输入框内的模型名称可手动切换。手选会固定当前对话的主控，选择「智能检测」或重新打开开关即可恢复。回复进行中也能选下一轮的模型，当前任务继续执行。普通对话保留各模型的署名和活动，切换时传递近期上下文。
+- 这是选型建议，无法限制供应方扣费。GPT 套餐耗尽后，继续使用 GPT 可能消耗积分。Fusion 不会自动购买积分或兑换额度重置券。
 
 ## macOS 安装包
+
+本版 DMG 适用于 Apple 芯片的 Mac（macOS 14 或更高版本），使用临时签名，尚未经过 Apple 公证。
 
 打开 DMG，把 `Fusion.app` 拖到「应用程序」，再启动 Fusion。应用内置 Node.js、前端和 Hub，启动时会复用同端口已运行的 Fusion 服务，或启动内置服务。默认工作区是「文稿」，数据写入 `~/.fusion-hub/`。关闭窗口后，已启动的 Hub 会留在本机处理后台任务。
 
@@ -122,9 +146,9 @@ FUSION_MODEL_CATALOG=off FUSION_CODEX_SYNC=off FUSION_PROVIDER_SYNC=off ./start-
 
 ## Codex 工作台
 
-启动 Fusion 后，在左侧打开「Codex 工作台」，或者在已导入的 Codex 对话里点击「在原生对话继续」。工作台调用本机 Codex CLI 的 [App Server](https://learn.chatgpt.com/docs/app-server)，使用原对话 ID、工作目录和服务提供商。建议使用 Codex CLI 0.172 或更新版本。CLI 沿用本机配置和登录。
+在普通对话的「更多对话操作」中选择「继续原生 Codex」，可以在当前页续接已有的原生会话，也可以随时返回对话记录。完整的「Codex 工作台」在左侧「工作区工具」里。工作台通过本机 Codex CLI 的 [App Server](https://learn.chatgpt.com/docs/app-server) 使用原对话 ID、工作目录和服务提供商。CLI 沿用本机配置和登录。
 
-工作台可以协助你继续旧对话、查看实时活动、应答权限请求、检查 Git 改动、暂存和撤回暂存，以及创建工作树。协作与工作流面板提供验证清单、命令排查、原生代码审查、断点、单模型交接、交叉复核、共享笔记与 Markdown 导出。派发前可以在同一面板编辑要交接的内容。独立交叉复核由 Antigravity 和 DeepSeek 分别执行，Codex 汇总。
+工作台可以协助你继续旧对话、查看实时活动、应答权限请求、检查 Git 改动、暂存和撤回暂存，以及创建工作树。新建对话直接说需求，主控根据任务和项目规则决定分工。各模型在原对话里署名汇报，展开活动可以查看实际记录的命令和文件。简单问题由主控直接回答。工作流里的「双模型核对」供需要第二份判断时使用，Antigravity 和 DeepSeek 分别检查，Codex 汇总。
 
 桌面端专有插件、浏览器与 Computer Use 仍取决于本机 Codex 客户端和 App Server 暴露的接口。原生会话可从两边打开，同一会话有任务运行时请在发起任务的客户端操作。
 
@@ -134,7 +158,7 @@ FUSION_MODEL_CATALOG=off FUSION_CODEX_SYNC=off FUSION_PROVIDER_SYNC=off ./start-
 
 ## 扩展模型
 
-在 Codex 工作台打开「扩展模型」，或者从一条 Fusion 对话点扩展模型按钮，让新会话的提示与回复同步到对应的 Fusion 对话。Fusion 通过 [ACP](https://agentclientprotocol.com/protocol/v1/overview) 接入 [XpressClaw 运行器清单](https://github.com/XpressAI/xpressclaw/blob/9f6f0cd302d03152d2a8174af5cf31b949b7b082/harnesses/runner-versions.json) 中的 17 个运行器，包括 Claude Code、GitHub Copilot、OpenCode、Kimi 和 Qwen。一个运行器可以暴露多个模型，实际可选项由该运行器返回。
+在 Codex 工作台打开「扩展模型」，或者从 Fusion 对话右上角的「更多」打开「扩展模型」，让新会话的提示与回复同步到对应的 Fusion 对话。Fusion 通过 [ACP](https://agentclientprotocol.com/protocol/v1/overview) 接入 [XpressClaw 运行器清单](https://github.com/XpressAI/xpressclaw/blob/9f6f0cd302d03152d2a8174af5cf31b949b7b082/harnesses/runner-versions.json) 中的 17 个运行器，包括 Claude Code、GitHub Copilot、OpenCode、Kimi 和 Qwen。一个运行器可以暴露多个模型，实际可选项由该运行器返回。
 
 每个运行器使用对应的本机 ACP 可执行文件及该工具的登录状态。页面会显示运行器命令及可选的环境变量覆盖。已安装、已连接及实际收到回复分别显示。跨连接继续原会话需要运行器支持 `session/load`。
 
@@ -144,25 +168,26 @@ FUSION_MODEL_CATALOG=off FUSION_CODEX_SYNC=off FUSION_PROVIDER_SYNC=off ./start-
 
 Fusion 扫描 Codex、Claude Code、Antigravity 和豆包 CLI 可读取的本机历史，按原始会话 ID 增量导入。「对话历史」显示来源与后台进度。打开一个对话时会优先检查该对话及已关联的原始记录；来源较慢时先显示本机已有消息，完成后自动更新。仍在补录的历史会分批处理。Codex 的分支历史按原生日志引用拼接；只有会话索引可读时，保留原会话入口并标记消息状态。子代理活动留在原会话，云端独有的会话需要原客户端提供可读记录。
 
+在 Fusion 对话中，点击回形针、粘贴或拖入图片可在发送前预览。Codex 与支持图片的 Antigravity CLI 会收到图片数据，豆包 CLI 当前接收文字。Codex 历史中还可以恢复有原始数据的图片。Fusion 发起的嵌套派发记录和同步插件事件按任务编号回到发起的对话，底层原生会话仍各自保存。
+
 ## 插件互通
 
-在「工作区工具 → 插件互通」输入本地插件包目录，可以检查 Codex、Claude Code 和 Agent Plugins 清单、技能以及 MCP 传输类型。工作台也能读取本机 Codex 已安装插件。
+在「插件互通」输入本地插件包目录，可以检查 Codex、Claude Code 和 Agent Plugins 清单、技能以及 MCP 传输类型。也可读取本机 Codex 已安装插件以及 MCP 实际返回的工具和授权状态。
 
 可复用的部分包括技能文件和 MCP 服务。两端各自声明插件清单、设置运行环境和登录授权。对依赖专属连接器、浏览器、钩子或平台界面的插件，需要按客户端适配。检查入口只读取结构和名称。参考 [OpenAI 插件打包](https://developers.openai.com/plugins/build/plugins)、[Claude 插件清单](https://code.claude.com/docs/en/plugins/manifest-reference) 和 [Claude 插件移植指引](https://developers.openai.com/plugins/guides/submit-claude-plugin)。
 
 ## 在 Codex 中启用自动分工
 
-1. 用原生 Codex 登录 ChatGPT 并打开一次会话，让 Codex 生成模型缓存。随后从 Fusion 源码目录运行 `./start-fusion.sh`。之前以 `FUSION_MODEL_CATALOG=off` 启动时，请停止旧进程并重新启动。终端会输出生成的模型目录路径。
-2. 对支持独立配置文件的 Codex 版本（已用 0.172 验证），将下方内容保存为 `~/.codex/fusion.config.toml`。设置了 `CODEX_HOME` 时，将文件放在该目录。把源码路径改成实际路径，Node.js 路径使用 `command -v node` 的输出。如果修改了 Hub 端口，配置中的三处端口都要一起改。
+1. 用原生 Codex 登录 ChatGPT，再从 Fusion 源码目录运行 `./start-fusion.sh`。macOS 可运行 `./macos/install-codex-gateway.sh` 启用后备网关，默认监听 8937。
+2. 想在 Codex 的同一个选择器里使用官方模型和 Fusion，可将下方提供商与 MCP 配置合并到现用配置，将 `model_provider` 设为 `fusion`，保留你日常使用的 `model`。备份后移除旧版 Fusion 使用的 `model_catalog_json`，让 Codex 走动态目录。想用独立入口，也可将配置写进 `~/.codex/fusion.config.toml`，另设 `model = "fusion-omni"` 再执行 `codex -p fusion`。设置了 `CODEX_HOME` 时用该目录。
 
 ~~~toml
-model = "fusion-omni"
 model_provider = "fusion"
-model_catalog_json = "/绝对路径/Fusion/fusion-hub/fusion-models.json"
 
 [model_providers.fusion]
 name = "Fusion (with ChatGPT)"
-base_url = "http://127.0.0.1:8935/codex-proxy/v1"
+base_url = "http://127.0.0.1:8937/codex-proxy/v1"
+model_catalog_url = "http://127.0.0.1:8937/codex-proxy/v1/models"
 requires_openai_auth = true
 wire_api = "responses"
 supports_websockets = false
@@ -173,7 +198,7 @@ args = ["/绝对路径/Fusion/fusion-hub/src/mcp-server.mjs"]
 env = { FUSION_HUB_URL = "http://127.0.0.1:8935", FUSION_PORT = "8935" }
 ~~~
 
-3. 保持 Hub 运行，执行 `codex -p fusion` 启动。用 `codex -p fusion mcp list` 检查 MCP 注册。要在桌面端使用，可把同样的设置合并进 `~/.codex/config.toml`，保留其他供应商与 MCP 设置。想保留原默认模型时，跳过首行 `model`，重新打开后手动选择「Fusion 全模型协同」。
+3. 把 Node.js 与 Fusion 源码路径替换成实际路径。未装后备网关时，将提供商的 8937 改为 Hub 端口。重新打开 Codex 或刷新模型列表，确认当前账号的官方模型和「Fusion 全模型协同」都能选择。目录每次通过 Codex 原生刷新时向官方查询，开放范围取决于账号和 Codex 版本。
 
 选择 `fusion-omni` 后，Codex 会加载[分工规则](AGENTS.md#模型自动分工)，按任务决定是否派发。实际处理请求的 Codex 模型可在 Fusion 控制面板切换。各执行节点使用各自在本机安装、登录的 CLI 和插件。
 
@@ -196,7 +221,7 @@ codex mcp list
 
 网关就绪后，把 Codex 使用的 `[model_providers.fusion]` 下的 `base_url` 改成 `http://127.0.0.1:8937/codex-proxy/v1`，然后重新打开 Codex。保留原供应商名称和其他设置。Hub 在线时，网关按原方式同步活动。Hub 暂时离线时，网关将普通 GPT 请求直接送到 Codex 上游；`fusion-omni` 的协作仍需要 Hub。已发出的请求若中途断开，可以在当前对话重试该轮。
 
-Antigravity 的桌面操作扩展和 macOS 改进发布在 [Antigravity Computer Use](https://github.com/AustinPerfect/antigravity-computer-use)。画布指针与桌面操作是独立功能。
+Antigravity 的桌面操作扩展和 macOS 改进发布在 [Antigravity Computer Use](https://github.com/AustinPerfect/antigravity-computer-use)。桌面操作沿用系统鼠标。Fusion 不再显示或同步模拟指针。
 
 ## 许可
 

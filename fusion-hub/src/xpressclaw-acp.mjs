@@ -5,14 +5,14 @@ import { createInterface } from 'node:readline';
 const protocolError = (message, status = 502) => Object.assign(new Error(message), { status });
 
 export class AcpConnection {
-	constructor(executable, args, cwd, onUpdate, onClose) {
+	constructor(executable, args, cwd, onUpdate, onClose, env = process.env) {
 		this.requests = new Map();
 		this.permissions = new Map();
 		this.nextId = 0;
 		this.closed = false;
 		this.onUpdate = onUpdate;
 		this.onClose = onClose;
-		this.child = spawn(executable, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], shell: false });
+		this.child = spawn(executable, args, { cwd, env, stdio: ['pipe', 'pipe', 'ignore'], shell: false });
 		const stop = () => this.close('运行器连接已关闭。');
 		this.child.once('error', stop);
 		this.child.stdin.on('error', stop);
@@ -70,6 +70,7 @@ export class AcpConnection {
 				options: (data.params.options || []).filter((o) => typeof o.optionId === 'string')
 					.map((o) => ({ id: o.optionId, kind: o.kind, name: String(o.name || o.optionId).slice(0, 180) })),
 			});
+			this.onPermission?.(key);
 		} else if (data.method === 'session/request_permission') {
 			this.write({ id: data.id, result: { outcome: { outcome: 'cancelled' } } });
 		} else {

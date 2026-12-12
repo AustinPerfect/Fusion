@@ -1,3 +1,6 @@
+import { quotaAdvice } from './usage.mjs';
+import { nativeRoom } from './conversation-work.mjs';
+import { currentNativeOrigin } from './live-codex.mjs';
 import http from 'node:http';
 import { handleCodexNativeRoutes } from './codex-native.mjs';
 import { handleCodexWorkspaceRoutes } from './codex-workspace.mjs';
@@ -12,18 +15,20 @@ import { fileURLToPath } from 'node:url';
 import { nowIso, store, WORKER_DEFINITIONS } from './state.mjs';
 import { detectCodexPlugins, getHarnessUsageSnapshot, getSystemResources, getWorkspaceGitDiff, getWorkspaceGitSummary } from './system.mjs';
 import { cancelDelegation, dispatchToWorker, waitForDelegation } from './workers.mjs';
-import { generateFusionModelCatalog, listAvailablePrimaryModels } from './codex-catalog.mjs';
+import { generateFusionModelCatalog, listAvailablePrimaryModels, watchCodexModelsCache } from './codex-catalog.mjs';
 import { handleCodexProxyRequest } from './codex-proxy.mjs';
 import { createReview, followUpReview, getReview, listReviews, ReviewError } from './reviews.mjs';
 import { listPrompts } from './prompt-library.mjs';
-import { cancelChatTurn, chatModelSettings, chatSnapshot, createChat, listChats, sendChatMessage, setChatTrash, startChatReview, updateChat, ChatError } from './chats.mjs';
+import { nativeConversationWork, cancelChatTurn, chatModelSettings, chatSnapshot, createChat, listChats, sendChatMessage, setChatTrash, startChatReview, updateChat, ChatError } from './chats.mjs';
 
 import { isBackgroundConversation, isImportedChat, listHistory, refreshConversationHistory, startCodexMirror, startHistoryImport, startProviderMirrors } from './history-import.mjs';
 import { ConversationLinkError, canonicalConversation, initializeConversationLinks, linkSettings, linksForView, updateConversationLinks } from './conversation-links.mjs';
 
 import { modelSettings, validateWorkerSelection } from './model-options.mjs';
-import { CanvasError, canvasSnapshot, editCanvas, startCanvasRun, cancelCanvasRun, getCanvasPointers, updateCanvasPointers } from './canvas.mjs';
+import { CanvasError, canvasSnapshot, editCanvas, startCanvasRun, cancelCanvasRun } from './canvas.mjs';
 import { visibleConversationMessage } from './conversation-content.mjs';
+import { AttachmentError, attachmentBodyLimit, serveAttachment } from './attachments.mjs';
+import { conversationId } from './history-identity.mjs';
 import { assignProject, catalogStatus, getProject, ProjectError, startProjectMirror, syncProjects } from './projects.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -77,20 +82,21 @@ function sendJson(res, status, data) {
 	res.end(JSON.stringify(data));
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, limit = 5 * 1024 * 1024) {
 	return new Promise((resolve, reject) => {
 		const chunks = [];
 		let size = 0;
 		req.on('data', (chunk) => {
 			size += chunk.length;
-			if (size > 5 * 1024 * 1024) {
-				reject(new Error('Request body too large'));
-				req.destroy();
+			if (size > limit) {
+				chunks.length = 0;
+				reject(new AttachmentError('请求内容过大。', 413));
 				return;
 			}
 			chunks.push(chunk);
 		});
 		req.on('end', () => {
+			if (size > limit) return;
 			const raw = Buffer.concat(chunks).toString('utf8').trim();
 			if (!raw) return resolve({});
 			try {
@@ -101,6 +107,37 @@ function readJsonBody(req) {
 		});
 		req.on('error', reject);
 	});
+}
+
+function originRun(req) {
+	const id = req.headers['x-fusion-origin-run'];
+	if (!id) return null;
+	const run = store.state.delegations.find((entry) => entry.id === id);
+	if (!run) throw new ChatError(409, '发起本次协作的任务已不存在。');
+	return run;
+}
+
+function dispatchOrigin(req) {
+	const parent = originRun(req);
+	if (parent && parent.status !== 'running') throw new ChatError(409, '该轮已结束，不能再派发任务。');
+	if (parent) return parent.conversationId ? {
+		conversationId: parent.conversationId, conversationTurnId: parent.conversationTurnId, parentDelegationId: parent.id,
+		assignedBy: parent.workerId, model: parent.model, nativeTurnId: parent.nativeTurnId,
+	} : {};
+	const thread = req.headers['x-fusion-codex-thread'];
+	if (typeof thread !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(thread)) return {};
+	const id = conversationId('codex', thread);
+	const entry = nativeRoom(store.state, thread);
+	const origin = currentNativeOrigin(id);
+	if (entry) return { conversationId: entry.id, ...origin };
+	if (store.state.backgroundSessions[id]) return {};
+	const at = nowIso();
+	store.state.conversations.push({
+		id, title: 'Codex 对话', project_id: store.state.projects[0]?.id, created_at: at, updated_at: at, participants: [],
+		imported: { source: 'codex', label: 'Codex', nativeThreadId: thread, historyStatus: 'index-only' },
+	});
+	store.bumpRevision('conversations');
+	return { conversationId: id, ...origin };
 }
 
 function buildAgentsList() {
@@ -158,7 +195,7 @@ function delegationToTask(d) {
 		agent_id: d.workerId,
 		parent_task_id: null,
 		sop_id: null,
-		conversation_id: 'conv-codex-main',
+		conversation_id: d.conversationId || null,
 		project_id: 'fusion-main',
 		created_at: d.createdAt,
 		updated_at: d.updatedAt,
@@ -328,8 +365,14 @@ const server = http.createServer(async (req, res) => {
 		const url = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`);
 		const pathname = url.pathname;
 		const method = req.method || 'GET';
+		if (method === 'GET' && (pathname === '/conversations/conv-codex-main' && !url.searchParams.has('archive')
+			|| pathname === '/' && !url.searchParams.has('compose') && !url.searchParams.has('layout'))) {
+			res.writeHead(302, { Location: '/conversations/new', 'Cache-Control': 'no-store' });
+			return res.end();
+		}
 		const chatId = decodeURIComponent(pathname).match(/^\/api\/(?:fusion\/chats|conversations)\/([^/]+)(?:\/|$)/)?.[1];
-		if (pathname.startsWith('/api/fusion/codex/') || pathname.startsWith('/api/fusion/plugins/') || pathname.startsWith('/api/fusion/xpressclaw/')
+		if (pathname === '/api/usage' || pathname.startsWith('/api/fusion/codex/') || pathname.startsWith('/api/fusion/plugins/') || pathname.startsWith('/api/fusion/xpressclaw/')
+			|| pathname.startsWith('/api/fusion/attachments/') || ['/api/fusion/dispatch', '/api/fusion/dispatch-parallel', '/api/fusion/plan', '/api/fusion/sync', '/api/fusion/reviews'].includes(pathname)
 			|| pathname === '/api/schedules' || pathname.startsWith('/api/schedules/') || ['/api/fusion/history', '/api/fusion/model-settings', '/api/fusion/chats', '/api/fusion/conversation-links', '/api/fusion/projects'].includes(pathname) || pathname.startsWith('/api/fusion/chats/') || pathname.startsWith('/api/fusion/projects/')
 			|| (chatId && (isImportedChat(chatId) || chatId.startsWith('chat-')))) {
 			const allowedHost = [`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`].includes(req.headers.host);
@@ -340,7 +383,14 @@ const server = http.createServer(async (req, res) => {
 			}
 		}
 
+		const attachment = pathname.match(/^\/api\/fusion\/attachments\/([^/]+)$/);
+		if (attachment && ['GET', 'HEAD'].includes(method)) return serveAttachment(req, res, attachment[1]);
+
 		if (pathname.startsWith('/api/fusion/codex/')) {
+			if (pathname === '/api/fusion/codex/conversation-work' && method === 'GET') {
+				const entry = nativeRoom(store.state, url.searchParams.get('threadId'));
+				return sendJson(res, 200, entry && !entry.trashAt ? nativeConversationWork(entry.id) : []);
+			}
 			if (await handleCodexWorkspaceRoutes(req, res, url)) return;
 			if (await handleCodexAssistRoutes(req, res, url, { sendJson, readJsonBody })) return;
 			if (await handleCodexNativeRoutes(req, res, url)) return;
@@ -381,6 +431,7 @@ const server = http.createServer(async (req, res) => {
 				release: releaseName,
 				build: 'local',
 				git_hash: 'fusion',
+				capabilities: ['conversation-images', 'scoped-model-activity', 'dynamic-codex-catalog', 'in-chat-delegation', 'account-quotas', 'smart-detection'],
 			});
 		}
 
@@ -512,10 +563,12 @@ const server = http.createServer(async (req, res) => {
 			});
 			return;
 		}
-		if (pathname === '/api/usage') {
+		if (pathname === '/api/usage' && method === 'GET') {
 			const refresh = url.searchParams.get('refresh') === 'true';
 			const usage = await getHarnessUsageSnapshot(refresh);
-			return sendJson(res, 200, usage);
+			const provider = url.searchParams.get('provider');
+			res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+			return res.end(JSON.stringify(provider ? { ...usage, accounts: usage.accounts.filter(a => a.provider === provider) } : usage));
 		}
 
 		// --- Fusion Master Control Panel APIs ---
@@ -559,7 +612,11 @@ const server = http.createServer(async (req, res) => {
 				const limit = Number.isSafeInteger(requested) ? Math.max(1, Math.min(requested, 1001)) : undefined;
 				return sendJson(res, 200, listChats(url.searchParams.get('q') || '', url.searchParams.get('view') === 'trash', undefined, limit));
 			}
-			if (method === 'POST') return sendJson(res, 201, createChat(await readJsonBody(req)));
+			if (method === 'POST') {
+				const body = await readJsonBody(req, attachmentBodyLimit);
+				if (Array.isArray(body.workerModels) && body.workerModels.some(item => item?.worker !== 'codex-worker')) await chatModelSettings('new');
+				return sendJson(res, 201, createChat(body));
+			}
 			return sendJson(res, 405, { error: '此对话接口不支持该请求方法。' });
 		}
 
@@ -602,11 +659,7 @@ const server = http.createServer(async (req, res) => {
 			const id = decodeURIComponent(room);
 			if (!action && method === 'GET') return sendJson(res, 200, canvasSnapshot(id));
 			if (!action && method === 'POST') return sendJson(res, 200, editCanvas(id, await readJsonBody(req)));
-			if (action === 'pointers' && !run && method === 'GET') {
-				if (req.headers.accept?.includes('text/event-stream')) return getCanvasPointers(id, res);
-				return sendJson(res, 200, getCanvasPointers(id));
-			}
-			if (action === 'pointers' && !run && method === 'POST') return sendJson(res, 200, updateCanvasPointers(id, await readJsonBody(req)));
+			if (action === 'pointers') return sendJson(res, 410, { error: '已停用画布指针同步。' });
 			if (action === 'runs' && !run && method === 'POST') return sendJson(res, 202, startCanvasRun(id, await readJsonBody(req)));
 			if (action === 'runs' && run && method === 'POST') return sendJson(res, 200, cancelCanvasRun(id, decodeURIComponent(run)));
 			return sendJson(res, 405, { error: '画布接口不支持此请求。' });
@@ -616,6 +669,7 @@ const server = http.createServer(async (req, res) => {
 		if (chatMatch) {
 			const id = decodeURIComponent(chatMatch[1]);
 			const [, , operation, turnId] = chatMatch;
+			if (id === 'conv-codex-main' && method !== 'GET') return sendJson(res, 410, { error: '旧任务记录只供查阅，请新建对话。' });
 			if (!operation && method === 'GET') {
 				const before = Number(url.searchParams.get('before'));
 				if (!(before > 0)) {
@@ -627,7 +681,7 @@ const server = http.createServer(async (req, res) => {
 						finally { clearTimeout(timer); }
 					}
 				}
-				return sendJson(res, 200, chatSnapshot(id, before > 0 ? before : undefined, url.searchParams.get('beforeSource') || id));
+				return sendJson(res, 200, chatSnapshot(id, before > 0 ? before : undefined, url.searchParams.get('beforeSource') || id, url.searchParams.get('project')));
 			}
 			if (!operation && method === 'PATCH') {
 				const body = await readJsonBody(req);
@@ -643,7 +697,7 @@ const server = http.createServer(async (req, res) => {
 			if (!operation && method === 'DELETE') return sendJson(res, 200, setChatTrash(id, true));
 			if (method === 'POST' && operation === 'turns' && turnId) return sendJson(res, 200, cancelChatTurn(id, decodeURIComponent(turnId)));
 			if (method === 'POST' && operation && !turnId) {
-				const body = await readJsonBody(req);
+				const body = await readJsonBody(req, operation === 'turns' ? attachmentBodyLimit : undefined);
 				await refreshConversationHistory(id);
 				const run = operation === 'turns' ? sendChatMessage : startChatReview;
 				return sendJson(res, 202, run(id, body));
@@ -665,7 +719,10 @@ const server = http.createServer(async (req, res) => {
 
 		if (pathname === '/api/fusion/reviews') {
 			if (method === 'GET') return sendJson(res, 200, { reviews: listReviews() });
-			if (method === 'POST') return sendJson(res, 202, createReview(await readJsonBody(req)));
+			if (method === 'POST') {
+				const { conversationId } = dispatchOrigin(req);
+				return sendJson(res, 202, createReview(await readJsonBody(req), { conversationId }));
+			}
 			return sendJson(res, 405, { error: '复核列表仅支持查询与新建。' });
 		}
 
@@ -700,12 +757,14 @@ const server = http.createServer(async (req, res) => {
 
 		if (pathname === '/api/fusion/dispatch' && method === 'POST') {
 			const body = await readJsonBody(req);
+			const origin = dispatchOrigin(req);
 			const delegation = await dispatchToWorker({
+				...origin,
 				worker: body.worker || body.agent,
 				title: body.title,
 				prompt: body.prompt,
-				assignedBy: body.assignedBy || 'codex-orchestrator',
-				workspace: body.workspace || store.state.workspace,
+				assignedBy: origin.assignedBy || body.assignedBy || 'codex-orchestrator',
+				workspace: body.workspace || store.state.chatRooms[origin.conversationId]?.workspace || store.state.workspace,
 				includeSharedContext: body.includeSharedContext !== false,
 				resumeSession: body.resumeSession !== false,
 				model: body.model || null,
@@ -722,14 +781,16 @@ const server = http.createServer(async (req, res) => {
 		if (pathname === '/api/fusion/dispatch-parallel' && method === 'POST') {
 			const body = await readJsonBody(req);
 			const items = Array.isArray(body.tasks) ? body.tasks : [];
+			const origin = dispatchOrigin(req);
 			const started = [];
 			for (const item of items) {
 				const d = await dispatchToWorker({
+					...origin,
 					worker: item.worker || item.agent,
 					title: item.title,
 					prompt: item.prompt,
-					assignedBy: body.assignedBy || 'codex-orchestrator',
-					workspace: item.workspace || body.workspace || store.state.workspace,
+					assignedBy: origin.assignedBy || body.assignedBy || 'codex-orchestrator',
+					workspace: item.workspace || body.workspace || store.state.chatRooms[origin.conversationId]?.workspace || store.state.workspace,
 					includeSharedContext: item.includeSharedContext !== false,
 					resumeSession: item.resumeSession !== false,
 					model: item.model || null,
@@ -761,6 +822,7 @@ const server = http.createServer(async (req, res) => {
 
 		if (pathname === '/api/fusion/plan' && method === 'POST') {
 			const body = await readJsonBody(req);
+			const origin = dispatchOrigin(req);
 			store.state.orchestrator.currentPlan = body.plan || body.summary || '';
 			store.state.orchestrator.currentFocus = body.focus || body.summary || '正在协调多模型执行';
 			store.state.orchestrator.status = body.status || 'running';
@@ -772,22 +834,27 @@ const server = http.createServer(async (req, res) => {
 				ws.lastActivityAt = store.state.orchestrator.lastUpdatedAt;
 			}
 			store.addSyncEvent({
+				...origin,
 				kind: 'plan',
-				actor: 'codex-orchestrator',
+				actor: origin.assignedBy || 'codex-orchestrator',
 				title: body.title || 'Codex 主调度发布任务分配计划',
 				detail: body.plan || body.summary || '',
 				status: body.status === 'idle' ? 'completed' : 'running',
 			});
 			store.broadcastFusionEvent('orchestrator_updated', store.state.orchestrator);
 			store.bumpRevision('agents', 'conversations');
-			return sendJson(res, 200, store.state.orchestrator);
+			const plan = { ...store.state.orchestrator };
+			if (plan.status !== 'idle') plan.quotaAdvice = await quotaAdvice(10_000);
+			return sendJson(res, 200, plan);
 		}
 
 		if (pathname === '/api/fusion/sync' && method === 'POST') {
 			const body = await readJsonBody(req);
+			const origin = dispatchOrigin(req);
 			const entry = store.addSyncEvent({
+				...origin,
 				kind: body.kind || 'narration',
-				actor: body.actor || 'codex-orchestrator',
+				actor: origin.assignedBy || body.actor || 'codex-orchestrator',
 				title: body.title || '同步状态更新',
 				detail: body.detail || '',
 				files: Array.isArray(body.files) ? body.files : [],
@@ -831,31 +898,43 @@ const server = http.createServer(async (req, res) => {
 
 		if (pathname === '/api/fusion/primary-model' && method === 'POST') {
 			const body = await readJsonBody(req);
-			const nextModel = String(body.model || '').trim();
+			const nextModel = typeof body.model === 'string' ? body.model.trim() : '';
+			const hasAutoEffort = typeof body.allowAutoEffort === 'boolean';
 			const available = listAvailablePrimaryModels();
-			if (!available.some((entry) => entry.slug === nextModel)) {
-				return sendJson(res, 400, { error: '请选择 Codex 模型目录中的模型。' });
+			if (!nextModel && !hasAutoEffort) {
+				return sendJson(res, 400, { error: '请选择 Codex 模型目录中的模型或更新自动档位设置。' });
 			}
-			let effectiveModel = nextModel;
-			if (MODEL_CATALOG_ENABLED) {
-				try {
-					effectiveModel = generateFusionModelCatalog(nextModel).upstreamModel;
-				} catch (error) {
-					return sendJson(res, 503, { error: `无法更新 Codex 模型目录：${error.message}` });
+			let effectiveModel = store.state.orchestrator.upstreamModel || 'gpt-6.2-sol';
+			if (hasAutoEffort) {
+				store.state.orchestrator.allowAutoEffort = body.allowAutoEffort;
+				store.scheduleSave();
+			}
+			if (nextModel) {
+				if (!available.some((entry) => entry.slug === nextModel)) {
+					return sendJson(res, 400, { error: '请选择 Codex 模型目录中的模型。' });
 				}
+				effectiveModel = nextModel;
+				if (MODEL_CATALOG_ENABLED) {
+					try {
+						effectiveModel = generateFusionModelCatalog(nextModel).upstreamModel;
+					} catch (error) {
+						return sendJson(res, 503, { error: `无法更新 Codex 模型目录：${error.message}` });
+					}
+				}
+				setPrimaryModel(effectiveModel);
+				store.addSyncEvent({
+					kind: 'context',
+					actor: 'codex-orchestrator',
+					title: `切换全模型协同主模型为 ${effectiveModel}`,
+					detail: `Codex 中选择 Fusion 全模型协同 (fusion-omni) 时，下一轮起自动路由至 ${effectiveModel}`,
+					status: 'completed',
+				});
 			}
-			setPrimaryModel(effectiveModel);
-			store.addSyncEvent({
-				kind: 'context',
-				actor: 'codex-orchestrator',
-				title: `切换全模型协同主模型为 ${effectiveModel}`,
-				detail: `Codex 中选择 Fusion 全模型协同 (fusion-omni) 时，下一轮起自动路由至 ${effectiveModel}`,
-				status: 'completed',
-			});
 			store.broadcastFusionEvent('orchestrator_updated', store.state.orchestrator);
 			store.bumpRevision('agents');
 			return sendJson(res, 200, {
 				upstreamModel: effectiveModel,
+				allowAutoEffort: store.state.orchestrator.allowAutoEffort !== false,
 				availablePrimaryModels: available,
 			});
 		}
@@ -902,7 +981,7 @@ const server = http.createServer(async (req, res) => {
 		}
 
 		if (pathname === '/api/conversations' && method === 'GET') {
-			return sendJson(res, 200, store.state.conversations.filter((conversation) => !conversation.imported && !conversation.trashAt));
+			return sendJson(res, 200, store.state.conversations.filter((conversation) => conversation.id !== 'conv-codex-main' && !conversation.imported && !conversation.trashAt));
 		}
 		const convMsgMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/messages$/);
 		if (convMsgMatch && method === 'GET') {
@@ -1081,7 +1160,7 @@ const server = http.createServer(async (req, res) => {
 
 		return serveStaticFile(req, res, pathname);
 	} catch (err) {
-		if (err instanceof ReviewError || err instanceof ChatError || err instanceof ConversationLinkError || err instanceof CanvasError || err instanceof ProjectError) return sendJson(res, err.status, { error: err.message });
+		if (err instanceof ReviewError || err instanceof ChatError || err instanceof ConversationLinkError || err instanceof CanvasError || err instanceof ProjectError || err instanceof AttachmentError) return sendJson(res, err.status, { error: err.message });
 		console.error('[fusion-hub] HTTP error:', err);
 		sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
 	}
@@ -1102,6 +1181,10 @@ server.listen(PORT, HOST, () => {
 			const cat = generateFusionModelCatalog(store.state.orchestrator.upstreamModel);
 			if (cat.upstreamModel !== store.state.orchestrator.upstreamModel) setPrimaryModel(cat.upstreamModel);
 			console.log(`[fusion-hub] 已生成 Codex 伪装模型目录 (${cat.virtualSlug} → ${cat.upstreamModel}, 共 ${cat.totalModels} 个模型): ${cat.path}`);
+			watchCodexModelsCache(
+				() => store.state.orchestrator.upstreamModel,
+				() => store.broadcastFusionEvent('orchestrator_updated', store.state.orchestrator),
+			);
 		}
 	} catch (err) {
 		console.warn('[fusion-hub] 生成 Codex 伪装模型目录失败:', err instanceof Error ? err.message : String(err));

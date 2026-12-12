@@ -1,8 +1,9 @@
 import { StringDecoder } from 'node:string_decoder';
+import { createHash } from 'node:crypto';
 import { buildUpstreamUrl, decodeBodyBuffer, HOP_BY_HOP_HEADERS, readRawBody } from './codex-http.mjs';
 import { activityTitle, isToolItem, itemActivity, mergeInventory, safeText, upsertActivity } from './activities.mjs';
 import { nowIso, store } from './state.mjs';
-import { FUSION_UPSTREAM_MODEL, FUSION_VIRTUAL_SLUG } from './codex-catalog.mjs';
+import { FUSION_UPSTREAM_MODEL, FUSION_VIRTUAL_SLUG, mergeOfficialCodexCatalog, proxyPrimaryModel } from './codex-catalog.mjs';
 import { activityFromCodexRequest, completeCodexActivity, signalCodexActivity } from './live-codex.mjs';
 
 const SSE_HEARTBEAT_MS = 12_000;
@@ -213,7 +214,7 @@ function createSseObserver({ originalModel, effectiveModel, isFusionVirtual, pro
 				agent_name: displayLabel,
 				source_label: displayLabel,
 				target_type: 'conversation',
-				target_id: 'conv-codex-main',
+				target_id: nativeTrace?.roomId || 'fusion-main',
 				target_title: promptSummary || `${displayLabel} 对话轮次`,
 				href: '/dashboard',
 				severity: errorMsg ? 'error' : 'success',
@@ -258,6 +259,8 @@ export async function handleCodexProxyRequest(req, res, url, timing = {}) {
 	const linkedRun = req.headers['x-fusion-run'];
 	const workerRun = typeof linkedRun === 'string' ? store.state.delegations.find((entry) => entry.id === linkedRun && entry.workerId === 'codex-worker' && entry.status === 'running') : null;
 	const isResponsesCall = /\/responses(\/compact)?$/.test(url.pathname) && method.toUpperCase() === 'POST';
+	const isCatalog = method.toUpperCase() === 'GET' && /^\/codex-proxy\/(?:v1\/)?models$/.test(url.pathname);
+	if (isCatalog) delete headers['if-none-match'];
 
 	if (bodyBuffer && bodyBuffer.length > 0 && String(headers['content-type'] || '').includes('application/json')) {
 		try {
@@ -268,7 +271,7 @@ export async function handleCodexProxyRequest(req, res, url, timing = {}) {
 				effectiveModel = parsed.model;
 				if (parsed.model === FUSION_VIRTUAL_SLUG || parsed.model.startsWith('fusion-')) {
 					isFusionVirtual = true;
-					effectiveModel = store.state.orchestrator.upstreamModel || FUSION_UPSTREAM_MODEL;
+					effectiveModel = proxyPrimaryModel(store.state.orchestrator.upstreamModel || FUSION_UPSTREAM_MODEL);
 					parsed.model = effectiveModel;
 					bodyBuffer = Buffer.from(JSON.stringify(parsed), 'utf8');
 					delete headers['content-encoding'];
@@ -311,9 +314,21 @@ export async function handleCodexProxyRequest(req, res, url, timing = {}) {
 			headers,
 			body: bodyBuffer,
 			redirect: 'manual',
-			signal: abortController.signal,
+			signal: isCatalog ? AbortSignal.any([abortController.signal, AbortSignal.timeout(15_000)]) : abortController.signal,
 		});
 		resetUpstreamDeadline();
+
+		if (isCatalog && upstream.ok) {
+			const official = await upstream.json();
+			const catalog = mergeOfficialCodexCatalog(official, store.state.orchestrator.upstreamModel);
+			const body = JSON.stringify(catalog);
+			res.writeHead(200, {
+				'Content-Type': 'application/json; charset=utf-8',
+				'Cache-Control': 'private, no-cache',
+				'ETag': '"' + createHash('sha256').update(body).digest('hex') + '"',
+			});
+			return res.end(body);
+		}
 
 		const responseHeaders = {};
 		upstream.headers.forEach((value, key) => {

@@ -1,14 +1,14 @@
 <script lang="ts">
 	import { replaceState } from '$app/navigation';
 	import { page } from '$app/stores';
-	import { Cpu, GitBranch, PanelRight, Waypoints, X } from '@lucide/svelte';
+	import { Cpu, GitBranch, PanelRight, X } from '@lucide/svelte';
 	import FusionCodexWorkbench from '$lib/components/FusionCodexWorkbench.svelte';
 	import FusionCodexWorkspace from '$lib/components/FusionCodexWorkspace.svelte';
 	import FusionCodexAssist from '$lib/components/FusionCodexAssist.svelte';
 	import { nativeRequest, type WorkContext } from '$lib/codex-native';
 
 	let context = $state<WorkContext>({ threadId: '', cwd: '', activeTurnId: '', latestText: '' });
-	let tab = $state<'git' | 'assist' | ''>('');
+	let tab = $state<'git' | ''>('');
 	let threadId = $state('');
 	let importError = $state('');
 	let promptDraft = $state<{ value: string; id: number }>();
@@ -57,7 +57,6 @@
 		{#if importError}<p role="alert">{importError}</p>{/if}
 		<a class="model-link" href={'/models' + (context.cwd ? '?cwd=' + encodeURIComponent(context.cwd) : '')}><Cpu size={15} />扩展模型</a>
 		<button type="button" aria-pressed={tab === 'git'} onclick={() => tab = tab === 'git' ? '' : 'git'}><GitBranch size={15} />Git 工作区</button>
-		<button type="button" aria-pressed={tab === 'assist'} onclick={() => tab = tab === 'assist' ? '' : 'assist'}><Waypoints size={15} />协作与工作流</button>
 	</div>
 	<div class="workbench-body">
 		<div class="chat-area">
@@ -66,20 +65,17 @@
 		{#if tab}
 			<aside class="tools-area" aria-labelledby="workbench-tools-title">
 				<header>
-					<h2 id="workbench-tools-title"><PanelRight size={15} />{tab === 'git' ? 'Git 工作区' : '协作与工作流'}</h2>
+					<h2 id="workbench-tools-title"><PanelRight size={15} />Git 工作区</h2>
 					<button type="button" aria-label="关闭工作台侧栏" onclick={() => tab = ''}><X size={15} /></button>
 				</header>
-				{#if tab === 'git'}
 					<FusionCodexWorkspace cwd={context.cwd} revision={context.activeTurnId} onSelectWorkspace={(path) => {
 						workspaceDraft = { path, id: ++actionId };
 						tab = '';
 					}} />
-				{:else}
 					<FusionCodexAssist {context} onDraft={(value) => {
 						promptDraft = { value, id: ++actionId };
 						tab = '';
 					}} />
-				{/if}
 			</aside>
 		{/if}
 	</div>

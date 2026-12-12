@@ -320,10 +320,10 @@
 				<section class="mx-auto w-full max-w-5xl rounded-xl border border-border bg-card p-4">
 					{#if agent.id === 'codex-orchestrator'}
 						<h2 class="text-sm font-semibold">Codex 主调度</h2>
-						<p class="mt-1 text-sm text-muted-foreground">在 Codex 对话里发起协作，模型进度和复核结果会同步到 Fusion 主控制面板。</p>
+						<p class="mt-1 text-sm text-muted-foreground">在对话里直接输入需求，各模型的进度和结果会回到原对话。</p>
 					{:else}
 						<h2 class="text-sm font-semibold">Fusion 本机执行节点</h2>
-						<p class="mt-1 text-sm text-muted-foreground">在 Fusion 主控制面板查看此节点的进度，或手动派发任务。</p>
+						<p class="mt-1 text-sm text-muted-foreground">主控按需分工，你可以在原对话里查看这个模型的操作和汇报。</p>
 					{/if}
 					<a href="/dashboard" class="mt-3 inline-block text-sm font-medium text-primary underline underline-offset-2">
 						打开 Fusion 主控制面板

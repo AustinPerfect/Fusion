@@ -545,7 +545,7 @@
 			agent_response: '模型响应',
 			agent_update: '实时进度',
 			task_message: '任务消息',
-			conversation_message: '协作对话',
+			conversation_message: '对话',
 			tool_call: '工具调用',
 			progress: '进度更新',
 			completion: '已完成',

@@ -116,7 +116,7 @@
 	{:else}
 		{#if previewOnly}
 			<p class="rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">
-				此处可浏览通用模板。Fusion 的内置工作流可在<a href="/dashboard?tab=reviews" class="ml-1 text-primary underline">独立复核</a>中运行。
+				此处可浏览通用模板。Fusion 的内置工作流可在<a href="/dashboard?tab=reviews" class="ml-1 text-primary underline">双模型核对</a>中运行。
 			</p>
 		{/if}
 		<div data-workflow-template-gallery class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">

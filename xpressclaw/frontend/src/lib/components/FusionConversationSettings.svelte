@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Link2 } from '@lucide/svelte';
-	import { loadComposerTarget, saveComposerTarget } from '$lib/composerDrafts';
+	import { canvasEnabled, setCanvasEnabled } from '$lib/fusionCanvasVisibility';
 
 	type Entry = { id: string; title: string; source: string; attachedTo: string | null };
 	type Settings = { enabled: boolean; conversations: Entry[] };
@@ -12,7 +12,7 @@
 	let saving = $state(false);
 	let target = $state('');
 	let source = $state('');
-	let canvasEnabled = $state(true);
+	let canvasSaveFailed = $state(false);
 	const entries = $derived(data?.conversations ?? []);
 	const attached = $derived(entries.filter((entry) => entry.attachedTo));
 	const targets = $derived(entries.filter((entry) => !entry.attachedTo));
@@ -46,17 +46,28 @@
 	}
 
 	onMount(() => {
-		canvasEnabled = loadComposerTarget('fusion.canvas.entry') !== 'off';
 		void request();
 	});
 </script>
+
+<section id="fusion-canvas" class="max-w-3xl rounded-lg border border-border bg-card p-4" aria-label="画布设置">
+	<label class="flex cursor-pointer items-center justify-between gap-4 text-sm font-medium">
+		<span>显示画布</span>
+		<input type="checkbox" aria-describedby="canvas-help" checked={$canvasEnabled} onchange={(event) => {
+			canvasSaveFailed = !setCanvasEnabled(event.currentTarget.checked);
+			if (canvasSaveFailed) event.currentTarget.checked = $canvasEnabled;
+		}} />
+	</label>
+	<p id="canvas-help" class="mt-1 text-sm text-muted-foreground">在已有对话中显示画布入口。关闭后保留所有图形和记录。</p>
+	{#if canvasSaveFailed}<p role="alert" class="mt-2 text-sm text-destructive">无法保存画布设置，请检查本地存储权限。</p>{/if}
+</section>
 
 {#if data || error}
 	<section id="fusion-conversations" class="max-w-3xl rounded-lg border border-border bg-card p-4" aria-labelledby="fusion-link-title">
 		<div class="flex items-start justify-between gap-4">
 			<div class="min-w-0">
 				<h2 id="fusion-link-title" class="flex items-center gap-2 text-sm font-semibold"><Link2 size={16} />对话关联</h2>
-				<p class="mt-1 text-sm text-muted-foreground">新协作自动归入发起它的对话。也可以在这里补录已有对话的关联。</p>
+				<p class="mt-1 text-sm text-muted-foreground">模型的操作和回复会自动回到原对话。这里可以额外关联已有对话。</p>
 			</div>
 			{#if data}
 				<label class="flex shrink-0 cursor-pointer items-center gap-2 text-sm font-medium">
@@ -100,14 +111,5 @@
 			</ul>
 		{/if}
 		{#if error}<p role="alert" class="mt-3 text-sm text-destructive">{error}</p>{/if}
-	</section>
-	<section class="max-w-3xl rounded-lg border border-border bg-card p-4" aria-label="画布设置">
-		<label class="flex items-center justify-between gap-4 text-sm">
-			<span>在对话中显示画布入口</span>
-			<input type="checkbox" checked={canvasEnabled} onchange={(event) => {
-				canvasEnabled = event.currentTarget.checked;
-				saveComposerTarget('fusion.canvas.entry', canvasEnabled ? 'on' : 'off');
-			}} />
-		</label>
 	</section>
 {/if}

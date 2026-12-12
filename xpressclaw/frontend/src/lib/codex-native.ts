@@ -1,3 +1,5 @@
+import type { ImageAttachmentUpload } from '$lib/api';
+
 export const nativeBase = '/api/fusion/codex';
 
 export type Thread = {
@@ -5,7 +7,7 @@ export type Thread = {
 	reasoningEffort?: string; modelProvider?: string; updatedAt?: number; turns?: Turn[];
 };
 export type Turn = {
-	id: string; status: string; items: NativeItem[]; error?: { message?: string };
+	id: string; status: string; model?: string; startedAt?: number; items: NativeItem[]; error?: { message?: string };
 };
 export type NativeModel = {
 	id: string; model: string; displayName: string; isDefault: boolean;
@@ -13,6 +15,7 @@ export type NativeModel = {
 };
 export type NativeItem = {
 	id: string; type: string; text?: string; content?: { type: string; text?: string; path?: string; name?: string }[];
+	images?: { id: string; name: string; mime_type: string; size_bytes: number; url: string }[]; unavailableImages?: number;
 	command?: string; aggregatedOutput?: string; exitCode?: number; cwd?: string; status?: string;
 	changes?: { path: string; diff?: string }[]; server?: string; tool?: string; query?: string;
 	path?: string; model?: string; agentPath?: string;
@@ -38,7 +41,8 @@ export type NativeEvent = {
 export type WorkContext = {
 	threadId: string; cwd: string; activeTurnId: string; latestText: string; latestCommand?: string; validationContext?: string;
 };
-export type TimelineEntry = { key: string; turnId: string; kind: 'user' | 'assistant' | 'activity' | 'plan'; title: string; body: string; status: string; command?: string };
+export type TimelineEntry = { key: string; turnId: string; model?: string; itemType?: string; startedAt?: number; changes?: NativeItem['changes']; kind: 'user' | 'assistant' | 'activity' | 'plan'; title: string; body: string; status: string; command?: string;
+	images?: NativeItem['images']; unavailableImages?: number };
 
 export async function nativeRequest<T>(path: string, body?: unknown): Promise<T> {
 	const response = await fetch(nativeBase + path, {
@@ -52,8 +56,8 @@ export async function nativeRequest<T>(path: string, body?: unknown): Promise<T>
 	}
 	return payload;
 }
-export async function rpc<T>(method: string, params: unknown): Promise<T> {
-	return (await nativeRequest<{ result: T }>('/rpc', { method, params })).result;
+export async function rpc<T>(method: string, params: unknown, images?: ImageAttachmentUpload[]): Promise<T> {
+	return (await nativeRequest<{ result: T }>('/rpc', { method, params, ...(images?.length ? { images } : {}) })).result;
 }
 
 export function publicText(text = '') {
@@ -61,11 +65,12 @@ export function publicText(text = '') {
 }
 
 export function describeItem(turnId: string, item: NativeItem): TimelineEntry | undefined {
-	const row: TimelineEntry = { key: turnId + ':' + item.id, turnId, kind: 'activity', title: '', body: '', status: item.status ?? '' };
+	const row: TimelineEntry = { key: turnId + ':' + item.id, turnId, model: item.model, itemType: item.type, changes: item.changes, kind: 'activity', title: '', body: '', status: item.status ?? '' };
 	switch (item.type) {
 		case 'userMessage':
 			row.kind = 'user'; row.title = '你';
-			row.body = publicText((item.content ?? []).map(c => c.type === 'text' ? c.text : c.name || c.path || ({ image: '［图片］', audio: '［音频］' }[c.type] ?? '')).filter(Boolean).join('\n')); break;
+			row.body = publicText((item.content ?? []).filter(c => c.type === 'text').map(c => c.text).join('\n'));
+			row.images = item.images; row.unavailableImages = item.unavailableImages; break;
 		case 'agentMessage': row.kind = 'assistant'; row.title = 'Codex'; row.body = publicText(item.text); break;
 		case 'plan': row.kind = 'plan'; row.title = '执行计划'; row.body = publicText(item.text); break;
 		case 'commandExecution':
@@ -94,6 +99,6 @@ export function historyEntries(turns: Turn[]) {
 	return turns.flatMap(turn => {
 		const items = (turn.items ?? []).flatMap(item => describeItem(turn.id, item) ?? []);
 		if (turn.error?.message) items.push({ key: turn.id + ':error', turnId: turn.id, kind: 'activity', title: '本轮失败', body: turn.error.message, status: 'failed' });
-		return items;
+		return items.map((entry): TimelineEntry => ({ ...entry, model: entry.model || turn.model, startedAt: turn.startedAt }));
 	});
 }

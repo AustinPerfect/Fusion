@@ -3,13 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { conversationId } from './history-identity.mjs';
-import { workerSelection } from './model-options.mjs';
-import { createReview } from './reviews.mjs';
 import { nowIso, store } from './state.mjs';
-import { dispatchToWorker } from './workers.mjs';
 
 const starting = new Set();
-const knownWorkers = new Set(['antigravity', 'deepseek-v4-1-flash', 'codex-worker']);
 const threadPattern = /^[a-z\d][a-z\d-]{5,95}$/i;
 const bad = (message, status = 400) => Object.assign(new Error(message), { status });
 const clipped = (value, limit) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
@@ -93,38 +89,7 @@ async function apply(body) {
 		store.scheduleSave();
 		return;
 	}
-	if (action !== 'handoff' && action !== 'review') throw bad('无法识别此工作流操作。');
-	const clientId = clipped(body.clientId, 80);
-	if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(clientId)) throw bad('缺少操作编号，请重试。');
-	if (data.work.some((row) => row.clientId === clientId)) return;
-	const worker = body.worker;
-	if (action === 'handoff' && !knownWorkers.has(worker)) throw bad('请选择协作模型。');
-	const title = clipped(body.title, 80) || (action === 'review' ? '原生对话交叉复核' : '原生对话协作交接');
-	const parent = conversationId('codex', threadId);
-	const linked = store.state.conversations.some((entry) => entry.id === parent) ? parent : undefined;
-	const row = { clientId, kind: action, id: null, title, status: 'starting', createdAt: nowIso() };
-	data.work = [row, ...data.work].slice(0, 12);
-	starting.add(clientId);
-	store.scheduleSave();
-	try {
-		if (action === 'review') {
-			row.id = createReview({ title, prompt: text, workspace: cwd, trigger: 'manual' },
-				{ conversationId: linked }).id;
-		} else {
-			const { model, effort } = workerSelection(worker, store.state.chatRooms[linked]?.modelSettings, true);
-			row.id = (await dispatchToWorker({
-				worker, title, workspace: cwd, model, effort,
-				prompt: '请只读核对以下交接内容。给出具体建议、文件或命令依据，并指出仍需确认的问题。\n\n' + text,
-				includeSharedContext: false, resumeSession: false, isolatedReview: true, conversationId: linked,
-			})).id;
-		}
-	} catch (error) {
-		row.status = 'failed';
-		row.error = clipped(error.message, 600);
-	} finally {
-		starting.delete(clientId);
-		store.scheduleSave();
-	}
+	throw bad('请直接在原对话发送任务。', 410);
 }
 
 export async function handleCodexAssistRoutes(req, res, url, { sendJson, readJsonBody }) {

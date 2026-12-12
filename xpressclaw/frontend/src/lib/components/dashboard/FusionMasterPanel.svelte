@@ -89,6 +89,7 @@
 		orchestrator: {
 			model: string;
 			upstreamModel?: string;
+			allowAutoEffort?: boolean;
 			availablePrimaryModels?: { slug: string; displayName: string; description: string }[];
 			effort: string;
 			status: string;
@@ -120,14 +121,6 @@
 	let initialReviewId = $state<string | null>(null);
 	let reviewRevision = $state(0);
 
-	// Quick dispatch drawer (optional manual test from panel; Codex remains primary)
-	let showQuickDispatch = $state(false);
-	let dispatchTarget = $state<'antigravity' | 'deepseek-v4-1-flash' | 'codex-worker' | 'all'>('deepseek-v4-1-flash');
-	let dispatchPrompt = $state('');
-	let dispatchTitle = $state('');
-	let dispatching = $state(false);
-	let dispatchMessage = $state('');
-
 	// Shared context editor
 	let newCtxKey = $state('');
 	let newCtxTitle = $state('');
@@ -154,8 +147,28 @@
 			: FALLBACK_PRIMARY_MODELS
 	);
 	let selectedPrimaryModel = $derived(fusion?.orchestrator.upstreamModel || fusion?.orchestrator.model || 'gpt-6.2-sol');
+	let allowAutoEffort = $derived(fusion?.orchestrator.allowAutoEffort !== false);
 	let savingPrimaryModel = $state(false);
 	let primaryModelNotice = $state('');
+
+	async function toggleAutoEffort(next: boolean) {
+		if (savingPrimaryModel) return;
+		savingPrimaryModel = true;
+		primaryModelNotice = '';
+		try {
+			const res = await fetch('/api/fusion/primary-model', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ allowAutoEffort: next }),
+			});
+			if (res.ok) {
+				primaryModelNotice = next ? '已允许主控按任务自动分配推理档位' : '已锁定为面板手动推理档位';
+				await loadState();
+			}
+		} finally {
+			savingPrimaryModel = false;
+		}
+	}
 
 	async function changePrimaryModel(nextModel: string) {
 		if (!nextModel || savingPrimaryModel) return;
@@ -269,56 +282,6 @@
 			source.close();
 		};
 	});
-
-	async function sendQuickDispatch() {
-		const prompt = dispatchPrompt.trim();
-		if (!prompt || dispatching) return;
-		dispatching = true;
-		dispatchMessage = '';
-		try {
-			if (dispatchTarget === 'all') {
-				const res = await fetch('/api/fusion/dispatch-parallel', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({
-						wait: false,
-						assignedBy: 'codex-orchestrator',
-						tasks: [
-							{ worker: 'antigravity', title: dispatchTitle || 'Antigravity 并行子任务', prompt },
-							{ worker: 'deepseek-v4-1-flash', title: dispatchTitle || 'DeepSeek V4.1 Flash 并行子任务', prompt },
-							{ worker: 'codex-worker', title: dispatchTitle || 'Codex 执行子节点任务', prompt },
-						],
-					}),
-				});
-				if (!res.ok) throw new Error((await res.json()).error || '并行派发失败');
-				dispatchMessage = '已同时派发给 3 个模型并行执行，实时进度显示在下方。';
-			} else {
-				const res = await fetch('/api/fusion/dispatch', {
-					method: 'POST',
-					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({
-						worker: dispatchTarget,
-						title: dispatchTitle.trim() || undefined,
-						prompt,
-						wait: false,
-						assignedBy: 'codex-orchestrator',
-					}),
-				});
-				if (!res.ok) throw new Error((await res.json()).error || '派发失败');
-				const created = (await res.json()) as Delegation;
-				selectedDelegationId = created.id;
-				dispatchMessage = `已派发给 ${created.workerTitle}，正在执行中…`;
-			}
-			dispatchPrompt = '';
-			dispatchTitle = '';
-			activeTab = 'delegations';
-			await loadState();
-		} catch (err) {
-			dispatchMessage = err instanceof Error ? err.message : String(err);
-		} finally {
-			dispatching = false;
-		}
-	}
 
 	async function cancelTask(id: string) {
 		await fetch(`/api/fusion/delegations/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: '{}' });
@@ -445,13 +408,7 @@
 			</div>
 
 			<div class="flex flex-wrap items-center gap-2">
-				<button
-					type="button"
-					onclick={() => (showQuickDispatch = !showQuickDispatch)}
-					class="rounded-lg border border-primary/30 bg-primary/10 px-3 py-1.5 text-xs font-semibold text-primary transition hover:bg-primary/20"
-				>
-					{showQuickDispatch ? '收起手动派发' : '+ 面板快捷派发测试'}
-				</button>
+				<a href="/conversations/new" class="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-accent">新建对话</a>
 				<button
 					type="button"
 					onclick={() => void loadState()}
@@ -477,6 +434,16 @@
 						<option value={m.slug}>{m.displayName} ({m.slug})</option>
 					{/each}
 				</select>
+				<label class="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-card px-2 py-1 text-[11px] text-foreground/90 hover:bg-accent" title="开启后主控可根据任务难度自动为子节点分配 low ~ persistent 推理档位；关闭后严格使用面板中手动指定的档位">
+					<input
+						type="checkbox"
+						checked={allowAutoEffort}
+						disabled={savingPrimaryModel}
+						onchange={(e) => void toggleAutoEffort(e.currentTarget.checked)}
+						class="h-3.5 w-3.5 rounded border-border accent-primary"
+					/>
+					<span>允许主控自动分配推理档位</span>
+				</label>
 				{#if primaryModelNotice}
 					<span class="text-[10px] font-medium text-primary">{primaryModelNotice}</span>
 				{/if}
@@ -529,53 +496,7 @@
 				configured={[...new Set([...enabledPlugins.map((plugin) => plugin.name), ...(fusion?.orchestrator.mcpServers ?? [])])]} />
 		</div>
 
-		{#if showQuickDispatch}
-			<div class="mt-3 rounded-xl border border-border bg-background/80 p-3 space-y-2.5">
-				<div class="flex flex-wrap items-center gap-2 text-xs">
-					<span class="font-medium text-muted-foreground">目标模型：</span>
-					{#each [
-						{ id: 'antigravity', label: 'Antigravity (agy)' },
-						{ id: 'deepseek-v4-1-flash', label: 'DeepSeek V4.1 Flash (豆包)' },
-						{ id: 'codex-worker', label: 'Codex 执行节点' },
-						{ id: 'all', label: '⚡ 三模型并行' },
-					] as target}
-						<button
-							type="button"
-							onclick={() => (dispatchTarget = target.id as typeof dispatchTarget)}
-							class="rounded-md border px-2.5 py-1 text-[11px] font-medium transition {dispatchTarget === target.id ? 'border-primary bg-primary text-primary-foreground' : 'border-border bg-card text-muted-foreground hover:text-foreground'}"
-						>
-							{target.label}
-						</button>
-					{/each}
-				</div>
-				<div class="grid gap-2 sm:grid-cols-[14rem_1fr_auto]">
-					<input
-						type="text"
-						bind:value={dispatchTitle}
-						placeholder="任务标题（可选）"
-						class="rounded-lg border border-border bg-card px-3 py-1.5 text-xs outline-none focus:ring-1 focus:ring-primary"
-					/>
-					<input
-						type="text"
-						bind:value={dispatchPrompt}
-						onkeydown={(e) => e.key === 'Enter' && sendQuickDispatch()}
-						placeholder="输入指令（自动注入共享上下文，结果会实时回显到下方和共享上下文）"
-						class="rounded-lg border border-border bg-card px-3 py-1.5 text-xs outline-none focus:ring-1 focus:ring-primary"
-					/>
-					<button
-						type="button"
-						onclick={sendQuickDispatch}
-						disabled={dispatching || !dispatchPrompt.trim()}
-						class="rounded-lg bg-primary px-4 py-1.5 text-xs font-semibold text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-					>
-						{dispatching ? '派发中…' : '立即派发'}
-					</button>
-				</div>
-				{#if dispatchMessage}
-					<p class="text-[11px] text-primary">{dispatchMessage}</p>
-				{/if}
-			</div>
-		{/if}
+
 	</div>
 
 	<!-- Three Worker Model Cards -->
@@ -634,7 +555,7 @@
 					onclick={() => (activeTab = 'reviews')}
 					class="rounded-md px-3 py-1 font-semibold transition {activeTab === 'reviews' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'}"
 				>
-					独立复核
+					双模型核对
 				</button>
 				<button
 					type="button"
@@ -662,7 +583,7 @@
 				<div class="max-h-[28rem] overflow-y-auto border-b border-border/60 divide-y divide-border/50 lg:border-b-0 lg:border-r">
 					{#if (fusion?.delegations ?? []).length === 0}
 						<div class="p-6 text-center text-xs text-muted-foreground">
-							暂无委派记录。<br />你可以在 Codex 中直接说“让 Antigravity 和 DeepSeek V4.1 Flash 一起处理…”，或点击上方“面板快捷派发测试”。
+							还没有分工记录。新建对话后，主控会根据任务决定是否分工。
 						</div>
 					{:else}
 						{#each fusion?.delegations ?? [] as item (item.id)}

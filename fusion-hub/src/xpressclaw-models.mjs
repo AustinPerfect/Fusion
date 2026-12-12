@@ -5,6 +5,7 @@ import { AcpConnection } from './xpressclaw-acp.mjs';
 import { manifestSource, runners } from './xpressclaw-runners.mjs';
 import { store, nowIso } from './state.mjs';
 import { rememberLinkedHistory } from './history-import.mjs';
+import { describeActivity } from './activities.mjs';
 
 const fail = (message, status = 400) => Object.assign(new Error(message), { status });
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
@@ -132,7 +133,28 @@ function messageToChat(s, turn, isPrompt) {
 		senderId: isPrompt ? 'user' : 'acp-' + s.runner, senderName: isPrompt ? '你' : name,
 		content: isPrompt ? turn.prompt : turn.output || turn.error || '本轮已结束。',
 		messageType: isPrompt ? 'message' : turn.status === 'failed' ? 'error' : 'response',
-		metadata: { acpSession: s.id, acpTurn: turn.id, model: turn.model } });
+		metadata: { acpSession: s.id, acpTurn: turn.id, model: turn.model, ...(isPrompt ? {} : { recordedRun: acpRun(s, turn) }) } });
+}
+
+function acpRun(s, turn) {
+	const name = runners.find((runner) => runner.id === s.runner)?.name || s.runner;
+	const activities = turn.activities.map((item) => ({
+		...describeActivity({ name: item.title, files: item.files }),
+		id: item.id, at: item.at || turn.startedAt, updatedAt: item.at || turn.startedAt, status: item.status,
+	}));
+	return {
+		id: turn.id, delegationId: null, worker: 'acp-' + s.runner, model: turn.model || name, title: name,
+		status: turn.status, activity: turn.activities.at(-1)?.title || '正在生成回复', activities,
+		files: [...new Set(turn.activities.flatMap((item) => item.files || []))], steps: [], toolCalls: activities.length,
+	};
+}
+
+export function activeAcpRuns(conversationIds) {
+	return Object.values(registry()).flatMap((session) => {
+		const turn = session.turns.at(-1);
+		return conversationIds.has(session.conversationId) && clients.has(session.id) && transientStatuses.has(turn?.status)
+			? [acpRun(session, turn)] : [];
+	});
 }
 
 async function finishTurn(s, client, turn) {

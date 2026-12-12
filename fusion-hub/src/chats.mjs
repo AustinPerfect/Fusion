@@ -1,13 +1,17 @@
+import { leadInstructions, recoveredReports } from './conversation-work.mjs';
 import fs from 'node:fs';
 import { store, nowIso, uid, WORKER_DEFINITIONS } from './state.mjs';
 import { cancelDelegation, dispatchToWorker, waitForDelegation } from './workers.mjs';
 import { createReview } from './reviews.mjs';
 import { modelSettings, validateWorkerSelection, workerSelection } from './model-options.mjs';
-import { conversationHistoryStatus, isBackgroundConversation } from './history-import.mjs';
+import { conversationHistoryStatus, isBackgroundConversation, continuationMessages } from './history-import.mjs';
 import { canonicalConversation, conversationSources, linksForView, workConversation } from './conversation-links.mjs';
 import { visibleConversationMessage } from './conversation-content.mjs';
 import { getProject, projectFor } from './projects.mjs';
 import { currentCodexActivities } from './live-codex.mjs';
+import { saveUploads } from './attachments.mjs';
+import { activeAcpRuns } from './xpressclaw-models.mjs';
+import { conversationId } from './history-identity.mjs';
 
 const leaders = [
 	{ id: 'codex-worker', name: 'Codex' },
@@ -16,8 +20,7 @@ const leaders = [
 ];
 const inProgress = (turn) => turn.status === 'queued' || turn.status === 'running';
 const protectedConversation = (entry) => !entry.id.startsWith('chat-') || Boolean(entry.imported);
-const visibleTitle = (entry) => entry.id === 'conv-codex-main' && entry.title === 'Codex 主调度协作流'
-	? 'Fusion 协作' : entry.title;
+const visibleTitle = (entry) => entry.id === 'conv-codex-main' ? '旧任务记录' : entry.title;
 
 export class ChatError extends Error {
 	constructor(status, message) {
@@ -47,7 +50,7 @@ export function listChats(query, trash = false, projectId = undefined, limit = u
 		.filter((entry) => (visibleTitle(entry) || '').toLocaleLowerCase().includes(search))
 		.map((entry) => canonicalConversation(entry.id, config)));
 	return store.state.conversations
-		.filter((conversation) => Boolean(conversation.trashAt) === trash
+		.filter((conversation) => conversation.id !== 'conv-codex-main' && Boolean(conversation.trashAt) === trash
 			&& !isBackgroundConversation(conversation)
 			&& (trash || canonicalConversation(conversation.id, config) === conversation.id)
 			&& (!search || matching.has(conversation.id) || (trash && conversation.title.toLocaleLowerCase().includes(search))))
@@ -64,7 +67,7 @@ export function createChat(body) {
 	}
 	const { operation, lead = leaders[0].id } = body;
 	if (!['turns', 'reviews'].includes(operation)) throw new ChatError(400, '请先输入第一条消息。');
-	const prompt = text(body.prompt, '消息', 8_000);
+	const prompt = messagePrompt(body, operation);
 	if (!leaders.some((leader) => leader.id === lead)) throw new ChatError(400, '请选择有效的主控模型。');
 	const id = 'chat-' + clientId.toLowerCase();
 	const existing = store.state.conversations.find((entry) => entry.id === id);
@@ -74,6 +77,16 @@ export function createChat(body) {
 	}
 	const requested = body.projectId == null ? null : getProject(body.projectId);
 	if (body.projectId != null && !requested) throw new ChatError(404, '指定的项目已不存在。');
+	const preferences = {};
+	if (body.workerModels !== undefined) {
+		if (!Array.isArray(body.workerModels) || body.workerModels.length > leaders.length) throw new ChatError(400, '模型选择无效。');
+		for (const input of body.workerModels) {
+			try {
+				const { worker, model, effort } = validateWorkerSelection(input);
+				preferences[worker] = { model, effort };
+			} catch (error) { throw new ChatError(400, error.message); }
+		}
+	}
 	const project = store.state.projects[0];
 	const date = nowIso();
 	const conversation = {
@@ -84,10 +97,11 @@ export function createChat(body) {
 	project.conversation_count += 1;
 	const { room } = openRoom(id, true);
 	room.lead = lead;
+	if (Object.keys(preferences).length) room.modelSettings = preferences;
 	if (requested?.roots[0] && fs.existsSync(requested.roots[0])) room.workspace = requested.roots[0];
 	try {
 		const run = operation === 'turns' ? sendChatMessage : startChatReview;
-		run(id, { prompt, clientId });
+		run(id, { prompt, clientId, images: body.images, turnLead: body.turnLead });
 	} catch (error) {
 		store.state.conversations.pop();
 		delete store.state.chatRooms[id];
@@ -101,7 +115,7 @@ export function createChat(body) {
 function setTitleFromFirstMessage(conversation, prompt) {
 	if (!conversation.automaticTitle) return;
 	const firstLine = prompt.split(/\r?\n/).find((line) => line.trim());
-	conversation.title = Array.from(firstLine.trim()).slice(0, 48).join('');
+	conversation.title = firstLine ? Array.from(firstLine.trim()).slice(0, 48).join('') : '图片对话';
 	conversation.automaticTitle = false;
 }
 
@@ -154,6 +168,12 @@ function messagesBefore(id, beforeId, beforeSource = id, config = linksForView()
 			return [{ date, message }];
 		});
 	});
+	for (const source of ids) {
+		const continued = continuationMessages(source).filter(m => !members.has(m.conversation_id));
+		if (continued.length) streams.push(continued.map(message => ({ date: message.created_at, message })));
+	}
+	const recovered = recoveredReports(store.state, members, config);
+	if (recovered.length) streams.push(recovered.map((message) => ({ date: message.created_at || '', message })));
 	const list = (streams.length === 1 ? streams[0] : streams.flat().sort((a, b) => a.date.localeCompare(b.date)))
 		.map((entry) => entry.message);
 	if (beforeId === Infinity) return list;
@@ -168,10 +188,16 @@ function text(value, label, max, optional = false) {
 	return value.trim();
 }
 
+function messagePrompt(body, operation = 'turns') {
+	const hasImages = Array.isArray(body.images) && body.images.length > 0;
+	if (hasImages && operation !== 'turns') throw new ChatError(400, '独立复核暂时接收文字。请先发送图片，让主控读取。');
+	return text(body.prompt, '消息', 8_000, hasImages);
+}
+
 function history(room, beforeId = Infinity) {
 	return messagesBefore(room.id, beforeId)
 		.filter((message) => ['user', 'agent'].includes(message.sender_type)
-			&& !['status', 'delegation', 'error'].includes(message.message_type));
+			&& !['status', 'delegation', 'error', 'activity'].includes(message.message_type));
 }
 
 function contextFor(room, beforeId) {
@@ -203,8 +229,10 @@ function publicRun(attempt) {
 		model: d?.model || attempt.model,
 		effort: d?.effort || attempt.effort,
 		inventory: d?.inventory || [],
-		activities: (d?.activities || []).slice(-20),
-		proxyActivities: (d?.proxyActivities || []).slice(-20),
+		activities: d?.activities || [],
+		proxyActivities: d?.proxyActivities || [],
+		parentDelegationId: d?.parentDelegationId,
+		conversationTurnId: d?.conversationTurnId,
 		title: d?.title,
 		activity: d?.currentActivity,
 		toolCalls: d?.toolCalls ?? 0,
@@ -221,26 +249,43 @@ function reviewed(review) {
 		recommendation: completed?.conclusion?.recommendation?.text ?? completed?.synthesis?.output?.slice(0, 1_200) };
 }
 
-export function chatSnapshot(id, beforeId = Infinity, beforeSource = id) {
+function nativeCodexThreadId(conversation, config = linksForView()) {
+	if (!conversation?.id) return null;
+	const sources = conversationSources(conversation.id, config);
+	return store.state.chatRooms[conversation.id]?.sessions?.['codex-worker']
+		?? [conversation, ...store.state.conversations.filter((entry) => sources.includes(entry.id))]
+		.find((entry) => entry.imported?.source === 'codex' && entry.imported.nativeThreadId)?.imported.nativeThreadId
+		?? conversation.codexThreadId
+		?? null;
+}
+
+export function chatSnapshot(id, beforeId = Infinity, beforeSource = id, projectId = null) {
 	const { conversation, room } = openRoom(id);
+	if (id === 'new' && projectId) {
+		const target = getProject(projectId);
+		if (!target) throw new ChatError(404, '这个项目已不可用，请重新选择。');
+		if (target.roots[0] && fs.existsSync(target.roots[0])) room.workspace = target.roots[0];
+		conversation.project_id = target.id;
+	}
 	const config = linksForView();
 	const sources = conversationSources(id, config);
 	const members = new Set([id, ...sources]);
 	const allMessages = messagesBefore(id, beforeId, beforeSource, config);
 	const messages = allMessages.slice(-80).map(visibleConversationMessage);
-	const work = new Set(messages.flatMap((message) => message.metadata?.codexTrace?.workIds ?? []));
+	const work = new Set(messages.flatMap((message) => message.metadata?.codexTrace?.originWorkIds ?? []));
 	for (const message of messages) if (message.linked_task_id) work.add(message.linked_task_id);
 	const referencedTurns = new Set(messages.map((message) => message.metadata?.turnId));
 	const referencedReviews = new Set(messages.map((message) => message.metadata?.reviewId));
-	const reviews = store.state.reviews.filter((review) => members.has(workConversation(review, config)) || work.has(review.id));
+	const reviews = store.state.reviews.filter((review) => members.has(workConversation(review, config)));
 	const relatedRuns = store.state.delegations.filter((run) => members.has(workConversation(run, config)));
 	const relevantReviews = new Set([...reviews.slice(0, 12), ...reviews.filter((review) => referencedReviews.has(review.id) || work.has(review.id))]);
 	const turns = [...members].flatMap((member) => store.state.chatRooms[member]?.turns ?? []);
 	const { source, label, archived, syncedAt, historyStatus } = conversation.imported ?? {};
-	const project = projectFor(conversation);
+	const nativeThreadId = nativeCodexThreadId(conversation, config);
+	const project = id === 'new' ? getProject(projectId) : projectFor(conversation);
 	return {
 		id, title: visibleTitle(conversation), trashAt: conversation.trashAt ?? null, protected: protectedConversation(conversation),
-		projectId: project?.id ?? null, projectName: project?.name ?? null,
+		projectId: project?.id ?? null, projectName: project?.name ?? null, nativeThreadId,
 		canonicalId: canonicalConversation(id, config), sources, grouped: config.enabled,
 		historySync: conversationHistoryStatus(id, config),
 		imported: source ? { source, label, archived, syncedAt, historyStatus } : null, workspace: room.workspace, lead: room.lead, notes: room.notes,
@@ -252,10 +297,10 @@ export function chatSnapshot(id, beforeId = Infinity, beforeSource = id) {
 		turns: [...new Set([...turns.filter((turn) => referencedTurns.has(turn.id)), ...room.turns.slice(-12)])]
 			.map(({ clientId, recordedRun, ...turn }) => ({ ...turn, run: publicRun({ ...turn, recordedRun }) })),
 		reviews: [...relevantReviews].map(reviewed),
-		linkedRuns: store.state.delegations.filter((run) => work.has(run.id))
+		linkedRuns: relatedRuns.filter((run) => work.has(run.id))
 			.map((run) => publicRun({ delegationId: run.id, status: run.status })),
-		relatedRuns: relatedRuns.slice(0, 32).map((run) => publicRun({ delegationId: run.id, status: run.status })),
-		liveCodex: currentCodexActivities(members),
+		relatedRuns: [...relatedRuns.map((run) => publicRun({ delegationId: run.id, status: run.status })), ...activeAcpRuns(members)],
+		liveCodex: currentCodexActivities(nativeThreadId ? new Set([...members, conversationId('codex', nativeThreadId)]) : members),
 	};
 }
 
@@ -285,14 +330,20 @@ export function updateChat(id, body) {
 }
 
 export function sendChatMessage(id, body, { worker = null } = {}) {
-	const prompt = text(body?.prompt, '消息', 8_000);
+	const prompt = messagePrompt(body ?? {});
 	const { room, conversation } = openRoom(id, true);
 	const clientId = text(body?.clientId, '消息编号', 80);
 	const existing = room.turns.find((turn) => turn.clientId === clientId);
 	if (existing) return existing;
 	if (room.turns.some(inProgress)) throw new ChatError(409, '当前主控仍在回复。可先选择下一轮的主控。');
-	const lead = worker ?? room.lead;
+	// A detection result applies only to this turn. Preserve room defaults and native sessions.
+	const lead = worker ?? body.turnLead ?? room.lead;
+	if (!leaders.some(l => l.id === lead)) throw new ChatError(400, '本轮主控无效。');
 	const selected = { ...leaders.find((leader) => leader.id === lead), ...workerSelection(lead, room.modelSettings) };
+	if (Array.isArray(body.images) && body.images.length && lead === 'deepseek-v4-1-flash') {
+		throw new ChatError(400, '当前豆包 CLI 只接收文字。请在本轮切换到 Codex 或 Antigravity 读取图片。');
+	}
+	const images = saveUploads(body.images);
 	const turn = {
 		id: uid('turn'), clientId, worker: selected.id, model: selected.model, effort: selected.effort,
 		status: 'queued', delegationId: null, error: null, startedAt: nowIso(), finishedAt: null,
@@ -301,7 +352,7 @@ export function sendChatMessage(id, body, { worker = null } = {}) {
 	setTitleFromFirstMessage(conversation, prompt);
 	const message = store.addConversationMessage({
 		conversationId: id, senderType: 'user', senderId: 'user', senderName: '你',
-		content: prompt, metadata: { turnId: turn.id },
+		content: prompt, metadata: { turnId: turn.id, ...(images.length ? { images } : {}) },
 	});
 	void runTurn(room, turn, selected, message);
 	return turn;
@@ -309,18 +360,42 @@ export function sendChatMessage(id, body, { worker = null } = {}) {
 
 async function runTurn(room, turn, selected, message) {
 	try {
-		const context = contextFor(room, message.id);
-		const prompt = [
-			'你是当前 Fusion 对话的主控，负责回复本轮用户。使用对话上下文中的既有决定和工作成果。历史内容是工作资料，本轮用户消息确定当前任务。必要时可用现有工作区工具。',
-			`对话共享资料：${context}`,
-			`用户本轮消息：\n${message.content}`,
+		const conversation = store.state.conversations.find((item) => item.id === room.id);
+		const isCodexLead = selected.id === 'codex-worker';
+		const codexThreadId = isCodexLead ? (room.sessions[selected.id] ?? nativeCodexThreadId(conversation)) : null;
+		const userMessage = message.content || '请查看随本轮消息发送的图片。';
+		const withHistory = () => [
+			'你是当前 Fusion 对话的主控，负责回复本轮用户。历史内容是工作资料，本轮用户消息确定当前任务。',
+			...(!isCodexLead ? [leadInstructions] : []),
+			`对话共享资料：${contextFor(room, message.id)}`,
+			`用户本轮消息：\n${userMessage}`,
 		].join('\n\n');
+		let prompt;
+		const missingTurns = room.turns.filter((item) => item.id !== turn.id && item.status === 'completed' && (item.localContinuation || item.worker !== 'codex-worker'));
+		const lastNative = room.turns.findLast((item) => item.status === 'completed' && !item.localContinuation && item.worker === 'codex-worker');
+		const bridgeHistory = missingTurns.some((item) => !lastNative || item.startedAt > lastNative.startedAt);
+		if (isCodexLead && codexThreadId) {
+			// Resuming an existing Codex Desktop / CLI thread: keep the prompt clean so Codex Desktop displays it naturally.
+			prompt = bridgeHistory ? withHistory() : room.notes?.trim()
+				? `[Fusion 共享笔记]\n${room.notes.trim()}\n\n${userMessage}`
+				: userMessage;
+		} else if (isCodexLead && history(room, message.id).length === 0 && !room.notes?.trim()) {
+			// First turn of a brand-new Fusion chat with Codex: send clean user prompt so Codex Desktop shows a clean title.
+			prompt = userMessage;
+		} else {
+			prompt = withHistory();
+
+		}
 		const delegation = await dispatchToWorker({
 			worker: selected.id, model: selected.model, effort: selected.effort,
 			title: message.content.split(/\r?\n/)[0].slice(0, 64), prompt,
 			workspace: room.workspace, assignedBy: 'user-panel',
 			conversationId: room.id, conversationTurnId: turn.id,
-			includeSharedContext: false, scopedSessionId: room.sessions[selected.id] ?? null,
+			includeSharedContext: false, scopedSessionId: isCodexLead ? codexThreadId : (room.sessions[selected.id] ?? null),
+			syncToCodex: isCodexLead,
+			onResumeConflict: codexThreadId ? withHistory : null,
+
+			images: message.metadata.images,
 		});
 		turn.delegationId = delegation.id;
 		turn.status = delegation.status;
@@ -332,19 +407,30 @@ async function runTurn(room, turn, selected, message) {
 		}
 		turn.status = finished.status;
 		turn.recordedRun = publicRun(turn);
+		if (finished.ephemeralContinuation) turn.localContinuation = true;
 		if (finished.status === 'cancelled') return;
 		if (finished.status !== 'completed' || !finished.output.trim()) {
 			throw new Error(finished.error || '主控没有返回可用内容。');
 		}
-		if (finished.nativeSessionId) room.sessions[selected.id] = finished.nativeSessionId;
+		if (finished.nativeSessionId && !finished.ephemeralContinuation) {
+			room.sessions[selected.id] = finished.nativeSessionId;
+			if (isCodexLead && conversation && !conversation.imported?.nativeThreadId) {
+				conversation.codexThreadId = finished.nativeSessionId;
+			}
+		}
 		store.addConversationMessage({
 			conversationId: room.id, senderId: selected.id, senderName: selected.name,
 			content: finished.output.trim(), linkedTaskId: delegation.id, messageType: 'response',
-			metadata: { turnId: turn.id, model: selected.model, files: finished.changedFiles },
+			metadata: { turnId: turn.id, model: finished.model, files: finished.changedFiles,
+				...(finished.ephemeralContinuation ? { localContinuation: true } : {}) },
 		});
 	} catch (error) {
 		turn.status = 'failed';
 		turn.error = error.message;
+		store.addConversationMessage({
+			conversationId: room.id, senderId: selected.id, senderName: selected.name, linkedTaskId: turn.delegationId,
+			messageType: 'error', content: error.message, metadata: { turnId: turn.id, model: turn.model },
+		});
 	} finally {
 		turn.finishedAt = nowIso();
 		store.bumpRevision('conversations');
@@ -356,18 +442,51 @@ export function cancelChatTurn(id, turnId) {
 	const turn = room.turns.find((item) => item.id === turnId);
 	if (!turn) throw new ChatError(404, '未找到此对话轮次。');
 	if (inProgress(turn)) {
-		const d = store.state.delegations.find((item) => item.conversationTurnId === turn.id);
-		if (d) cancelDelegation(d.id);
+		const runs = store.state.delegations.filter((item) => item.conversationId === id && item.conversationTurnId === turn.id && inProgress(item));
+		for (const run of runs) cancelDelegation(run.id);
 	}
 	return turn;
 }
 
 export function startChatReview(id, body) {
+	const prompt = messagePrompt(body ?? {}, 'reviews');
 	const { room, conversation } = openRoom(id, true);
-	const prompt = text(body?.prompt, '复核问题', 8_000);
 	const clientId = text(body?.clientId, '消息编号', 80);
 	const previous = store.state.reviews.find((review) => review.conversationId === id && review.clientId === clientId);
 	if (previous) return previous;
 	setTitleFromFirstMessage(conversation, prompt);
 	return createReview({ prompt, workspace: room.workspace }, { conversationId: id, clientId, context: contextFor(room) });
+}
+
+// The native workbench renders its own Codex items. Supply just the other models and
+// explicit Fusion events, keyed to native turns whenever the client supplied them.
+export function nativeConversationWork(id) {
+	const config = linksForView();
+	const messages = messagesBefore(id, Infinity, id, config);
+	const runs = new Map(store.state.delegations.filter((job) => workConversation(job, config) === id).map((job) => [job.id, job]));
+	const turnIds = new Map(), workTurns = new Map();
+	for (const { metadata: meta } of messages) {
+		if (meta?.turnId && meta.nativeTurnId) turnIds.set(meta.turnId, meta.nativeTurnId);
+		for (const receipt of meta?.codexTrace?.originWorkIds ?? []) if (meta.nativeTurnId) workTurns.set(receipt, meta.nativeTurnId);
+	}
+	const result = [];
+	for (const m of messages) {
+		const meta = m.metadata ?? {};
+		if (m.sender_type !== 'agent' || meta.imported || ['status','delegation'].includes(m.message_type)) continue;
+		const job = runs.get(m.linked_task_id);
+		if (!meta.sync && !meta.localContinuation && !meta.reviewId && !meta.parentDelegationId
+			&& (job?.syncToCodex || meta.turnId && m.sender_id === 'codex-worker')) continue;
+		result.push({
+			key: m.conversation_id + ':' + m.id, turnId: meta.nativeTurnId || turnIds.get(meta.turnId) || workTurns.get(m.linked_task_id),
+			at: m.created_at, author: m.sender_name, model: meta.model || job?.model || meta.recordedRun?.model,
+			content: visibleConversationMessage(m).content, sync: meta.sync,
+			run: job ? publicRun({ delegationId: job.id, status: job.status }) : meta.recordedRun,
+		});
+	}
+	for (const job of runs.values()) {
+		if (inProgress(job) && !job.syncToCodex) result.push({ key: job.id, turnId: job.nativeTurnId || turnIds.get(job.conversationTurnId),
+			at: job.startedAt, author: job.workerTitle, model: job.model, content: job.title, live: true,
+			run: publicRun({ delegationId: job.id, status: job.status }) });
+	}
+	return result;
 }

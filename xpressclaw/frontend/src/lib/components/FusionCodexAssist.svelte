@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
-	import { Check, ClipboardList, Download, GitBranch, RefreshCw, ShieldCheck, Terminal, Waypoints } from '@lucide/svelte';
+	import { Check, ClipboardList, Download, GitBranch, RefreshCw, ShieldCheck, Terminal, FileText } from '@lucide/svelte';
 	import { nativeRequest, publicText, rpc, type WorkContext } from '$lib/codex-native';
 	import { renderContent } from '$lib/formatMessage';
 
@@ -9,18 +9,17 @@
 	type Checkpoint = { text: string; cwd: string; createdAt: string; command: string };
 	type Work = { clientId: string; kind: 'review' | 'handoff'; id: string | null; title: string; status: string; model?: string; effort?: string; output?: string; error?: string };
 	type Status = { checkpoint: Checkpoint | null; work: Work[] };
-	type Action = 'checkpoint' | 'share' | 'handoff' | 'review';
+	type Action = 'checkpoint' | 'share';
 
 	let { context, onDraft }: { context: WorkContext; onDraft: (value: string) => void } = $props();
 	let data = $state<Status>({ checkpoint: null, work: [] });
 	let workspace = $state<Git>();
 	let note = $state('');
-	let worker = $state('deepseek-v4-1-flash');
+
 	let pending = $state('');
 	let message = $state('');
 	let error = $state('');
 	let generation = 0;
-	let collaborationRequest: { key: string; id: string } | undefined;
 	const active = (status: string) => ['starting', 'queued', 'running', 'reviewing', 'synthesizing'].includes(status);
 	const labels: Record<string, string> = {
 		starting: '启动中', queued: '排队中', running: '执行中', reviewing: '复核中', synthesizing: '汇总中',
@@ -39,7 +38,6 @@
 			error = '';
 			message = '';
 			pending = '';
-			collaborationRequest = undefined;
 		});
 		if (id && cwd) void refresh(id, token).catch((caught: Error) => { if (token === generation) error = caught.message; });
 	});
@@ -87,7 +85,7 @@
 			'对话：' + context.threadId,
 			jobDetails(),
 			workspace ? 'Git 分支：' + (workspace.branch || '分离 HEAD') + '\n\n' + changedPaths(workspace) : '',
-			note.trim() ? '## 交接笔记\n\n' + note.trim() : '',
+			note.trim() ? '## 进度笔记\n\n' + note.trim() : '',
 			data.checkpoint ? '## 保存的断点\n\n' + data.checkpoint.text : '',
 		].filter(Boolean).join('\n\n') + '\n';
 	}
@@ -110,25 +108,20 @@
 	function apply(action: Action) {
 		const text = note.trim();
 		const { threadId, cwd, latestCommand } = context;
-		const dispatch = action === 'handoff' || action === 'review';
-		const key = JSON.stringify([threadId, action, worker, text]);
-		if (dispatch && collaborationRequest?.key !== key) collaborationRequest = { key, id: crypto.randomUUID() };
 		return run(action, async (token) => {
 			const result = await nativeRequest<Status>('/assist', {
 				threadId, cwd, action, text, command: latestCommand,
-				...(dispatch ? { clientId: collaborationRequest?.id, worker } : {}),
 			});
 			if (token !== generation) return;
-			if (dispatch) collaborationRequest = undefined;
 			data = result;
-			message = { checkpoint: '断点已保存。', share: '已写入 Fusion 共享上下文。', handoff: '交接请求已记录。', review: '交叉复核请求已记录。' }[action];
+			message = { checkpoint: '断点已保存。', share: '已写入 Fusion 共享上下文。' }[action];
 		});
 	}
 </script>
 
 <div class="assist">
 	{#if !context.threadId || !context.cwd}
-		<p class="muted">打开一个 Codex 对话后即可使用工作流。</p>
+		<p class="muted">打开一个 Codex 对话后即可查看工作笔记。</p>
 	{:else}
 		<section aria-labelledby="assist-local">
 			<h3 id="assist-local"><ClipboardList size={15} />代码检查</h3>
@@ -157,8 +150,8 @@
 		</section>
 
 		<section aria-labelledby="assist-share">
-			<h3 id="assist-share"><Waypoints size={15} />断点与模型协作</h3>
-			<label for="codex-handoff-note">交接笔记</label>
+			<h3 id="assist-share"><FileText size={15} />工作笔记</h3>
+			<label for="codex-handoff-note">进度笔记</label>
 			<textarea id="codex-handoff-note" bind:value={note} placeholder="输入进度、下一步和需要核对的内容" rows="5" maxlength="7000"></textarea>
 			<div class="actions">
 				<button type="button" onclick={() => { note = [note.trim(), jobDetails()].filter(Boolean).join('\n\n').slice(0, 7000); }}>带入近期记录</button>
@@ -170,18 +163,7 @@
 				<button type="button" onclick={exportRecord}><Download size={14} />导出工作记录</button>
 			</div>
 			{#if data.checkpoint}<p class="muted">断点保存于 {new Date(data.checkpoint.createdAt).toLocaleString('zh-CN')}</p>{/if}
-			<div class="actions">
-				<label for="codex-handoff-worker">交接模型</label>
-				<select id="codex-handoff-worker" bind:value={worker} disabled={!!pending}>
-					<option value="deepseek-v4-1-flash">DeepSeek</option>
-					<option value="antigravity">Antigravity</option>
-					<option value="codex-worker">Codex 执行节点</option>
-				</select>
-				<button type="button" disabled={!!pending || !note.trim()} onclick={() => apply('handoff')}>交给一个模型核对</button>
-				<button type="button" disabled={!!pending || !note.trim()} onclick={() => apply('review')}>发起交叉复核</button>
-			</div>
-			<p class="muted">提交所填笔记。交叉复核使用两个独立模型，由 Codex 汇总。</p>
-		</section>
+			</section>
 
 		{#if pending}<p class="muted" role="status">正在处理…</p>{/if}
 		{#if message}<p role="status">{message}</p>{/if}
@@ -189,7 +171,7 @@
 
 		{#if data.work.length}
 			<section aria-labelledby="assist-results">
-				<h3 id="assist-results">协作记录 <button type="button" aria-label="刷新协作记录" disabled={!!pending} onclick={() => run('refresh', (token) => refresh(context.threadId, token))}><RefreshCw size={13} /></button></h3>
+				<h3 id="assist-results">此前的核对记录 <button type="button" aria-label="刷新此前的核对记录" disabled={!!pending} onclick={() => run('refresh', (token) => refresh(context.threadId, token))}><RefreshCw size={13} /></button></h3>
 				{#each data.work as job (job.clientId)}
 					<details>
 						<summary>{job.title} · {labels[job.status] ?? job.status}</summary>
@@ -197,7 +179,6 @@
 						{#if job.error}<p class="error">{job.error}</p>{/if}
 						{#if job.output}
 							<div class="work-output">{@html renderContent(publicText(job.output))}</div>
-							<button type="button" onclick={() => onDraft('请结合当前对话核对这份协作结果。\n\n' + publicText(job.output))}>带回对话</button>
 						{/if}
 						{#if job.id}<a href={(job.kind === 'review' ? '/dashboard?review=' : '/tasks/') + encodeURIComponent(job.id)}>执行详情</a>{/if}
 					</details>
@@ -213,7 +194,7 @@
 	h3,.actions,button { display:flex; align-items:center; gap:6px; }
 	h3 { font-size:13px; font-weight:650; }
 	.actions { flex-wrap:wrap; }
-	button,textarea,select { border:1px solid hsl(var(--border)); border-radius:6px; padding:5px 8px; background:hsl(var(--background)); color:inherit; }
+	button,textarea { border:1px solid hsl(var(--border)); border-radius:6px; padding:5px 8px; background:hsl(var(--background)); color:inherit; }
 	button:hover:enabled { background:hsl(var(--muted)); }
 	button:disabled { opacity:.5; }
 	textarea { min-height:85px; width:100%; resize:vertical; }

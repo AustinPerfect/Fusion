@@ -3,6 +3,7 @@
 	import { rpc } from '$lib/codex-native';
 
 	type Plugin = { name: string; enabled: boolean; interface?: { displayName?: string } };
+	type Server = { name: string; authStatus?: string; tools?: Record<string, unknown> };
 	type Inspection = {
 		manifests: { kind: string; filename: string; name: string }[];
 		skills: string[];
@@ -18,6 +19,11 @@
 	let loadingPlugins = $state(false);
 	let error = $state('');
 	let inventoryError = $state('');
+	let servers = $state<Server[]>();
+	let loadingServers = $state(false);
+	let serversError = $state('');
+	let cursor = $state<string | null>(null);
+	const authLabels: Record<string, string> = { unsupported: '未提供 OAuth', notLoggedIn: '待登录', bearerToken: '令牌', oAuth: 'OAuth 已连接', oauth: 'OAuth 已连接' };
 
 	async function inspect() {
 		if (!directory.trim() || busy) return;
@@ -41,6 +47,20 @@
 			plugins = result.marketplaces.flatMap((marketplace) => marketplace.plugins);
 		} catch (caught) { inventoryError = (caught as Error).message; }
 		finally { loadingPlugins = false; }
+	}
+
+	async function loadServers(more = false) {
+		if (loadingServers) return;
+		loadingServers = true;
+		serversError = '';
+		try {
+			const result = await rpc<{ data: Server[]; nextCursor?: string | null }>('mcpServerStatus/list', {
+				detail: 'toolsAndAuthOnly', limit: 40, ...(more && cursor ? { cursor } : {}),
+			});
+			servers = more ? [...(servers ?? []), ...result.data] : result.data;
+			cursor = result.nextCursor ?? null;
+		} catch (caught) { serversError = (caught as Error).message; }
+		finally { loadingServers = false; }
 	}
 </script>
 
@@ -96,5 +116,27 @@
 			</ul>
 		{/if}
 	</section>
-	<p class="mt-4 text-xs leading-relaxed text-muted-foreground">技能文件可以共用。MCP 可共享服务，客户端各自配置并登录。市场安装状态、应用连接和界面扩展由各客户端管理。</p>
+	<section class="mt-4 rounded-lg border border-border p-4">
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<h2 class="text-sm font-semibold">Codex 工作台 MCP 工具</h2>
+			<button class="rounded-md border border-border px-3 py-1.5 text-xs hover:bg-muted disabled:opacity-50" type="button"
+				disabled={loadingServers} onclick={() => void loadServers()}>{loadingServers ? '读取中…' : '检查连接'}</button>
+		</div>
+		{#if serversError}<p class="mt-2 text-sm text-destructive" role="alert">{serversError}</p>{/if}
+		{#if servers}
+			<ul class="mt-2 grid gap-2 text-sm">
+				{#each servers as server (server.name)}
+					{@const tools = Object.keys(server.tools ?? {})}
+					<li>
+						<details>
+							<summary>{server.name} <span class="text-xs text-muted-foreground">· {tools.length} 个工具{server.authStatus ? ' · ' + (authLabels[server.authStatus] ?? server.authStatus) : ''}</span></summary>
+							<p class="mt-1 break-words pl-3 text-xs text-muted-foreground">{tools.join('、') || '当前没有返回工具'}</p>
+						</details>
+					</li>
+				{:else}<li class="text-muted-foreground">工作台未读取到 MCP 服务</li>{/each}
+			</ul>
+			{#if cursor}<button class="mt-2 text-xs text-primary" type="button" disabled={loadingServers} onclick={() => void loadServers(true)}>加载更多服务</button>{/if}
+		{/if}
+	</section>
+	<p class="mt-4 text-xs leading-relaxed text-muted-foreground">技能文件可以共用。MCP 服务在各客户端配置并登录，已连接的工具可在 Codex 工作台对话中使用。</p>
 </div>

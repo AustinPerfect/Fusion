@@ -5,7 +5,6 @@ import { workerSelection } from './model-options.mjs';
 import { nowIso, store, uid, WORKER_DEFINITIONS } from './state.mjs';
 import { cancelDelegation, dispatchToWorker, waitForDelegation } from './workers.mjs';
 import { applyCanvasActions, CanvasError, canvasHeight, canvasHistory, canvasWidth, identifier } from './canvas-document.mjs';
-import { pointerLimit, postCanvasPointers, readCanvasPointers, setModelPointers, streamCanvasPointers } from './canvas-pointers.mjs';
 
 export { CanvasError };
 
@@ -29,7 +28,7 @@ function publicCanvas(board) {
 	const room = store.state.chatRooms[board.id];
 	return {
 		id: board.id, width: canvasWidth, height: canvasHeight, revision: board.revision,
-		objects: board.objects, links: board.links, events: board.events, pointerLimit,
+		objects: board.objects, links: board.links, events: board.events, pointerLimit: 1,
 		canUndo: Boolean(board.undoStack?.length || board.lastUndo?.revision === board.revision),
 		canRedo: Boolean(board.redoStack?.length),
 		runs: board.runs.map(({ id, worker, model, effort, prompt, status, summary, error, delegationId }) => ({
@@ -47,14 +46,6 @@ export function canvasSnapshot(id) {
 	return publicCanvas(roomCanvas(id));
 }
 
-export function getCanvasPointers(id, response) {
-	const canvas = roomCanvas(id);
-	return response ? streamCanvasPointers(canvas.id, response) : readCanvasPointers(canvas.id);
-}
-
-export function updateCanvasPointers(id, body) {
-	return postCanvasPointers(roomCanvas(id).id, body);
-}
 
 export function editCanvas(id, body) {
 	const board = roomCanvas(id, true);
@@ -152,7 +143,7 @@ function drawingInstructions(board, run, selection) {
 		'对象 kind 支持 note、text、frame、rectangle、ellipse、diamond、path。tone 支持 mint、sand、violet、blue、rose、slate。可设 fontSize、align（left/center/right）、strokeWidth、fill、dashed、group。path 额外要求 points，如 [[0,0],[0.4,0.9],[1,1]]，坐标在该对象宽高内归一化到 0–1。',
 		'用 {"op":"update","id":"对象编号","text":"新文字"} 修改对象。用 {"op":"connect","id":"wire-1","from":"起点","to":"终点","label":"条件","route":"elbow","head":"end"} 连线。route 可为 straight/elbow/curve，head 可为 end/both/none。updateLink 可通过连线 id 更新样式与文字。',
 		'用 {"op":"arrange","items":["编号1","编号2"],"mode":"left"} 排版。mode 支持 left/center/right/top/middle/bottom/spread-x/spread-y/grid。用 order 与 mode front/back 调层级。仅按用户明确要求用 remove 删除。已有锁定对象应跳过。',
-		'本轮新对象和连线使用唯一短 ID，先 add 再 connect。操作可带 pointer，如 "layout"、"text"、"wires"，同一职责复用一个指针。最多 160 个画布内指针，不创建额外模型会话。',
+		'本轮新对象和连线使用唯一短 ID，先 add 再 connect。只提交实际编辑操作，不生成模拟光标或额外会话。',
 		'画布坐标原点在左上，范围 2400×1600。优先把新增内容放在视口的空白区，保留现有内容。scope 为 selection 时，只编辑选中的已有对象，新增对象和新建对象间连线照常可用。',
 		JSON.stringify(drawingContext(board, selection.selected, selection.scope, selection.view)),
 		'用户本轮任务：' + run.prompt,
@@ -165,17 +156,6 @@ async function executeCanvasRun(board, run, selection) {
 	const requestedWorkspace = store.state.chatRooms[board.id]?.workspace;
 	const workspace = requestedWorkspace && fs.existsSync(requestedWorkspace) ? requestedWorkspace : store.state.workspace;
 	const instructions = drawingInstructions(board, run, selection);
-	const view = selection.view;
-	const anchor = board.objects.find((item) => selection.selected.has(item.id));
-	const planning = [{
-		id: 'main', name: actor.name + ' · 构图', intent: 'select',
-		x: anchor ? anchor.x + anchor.width / 2 : view ? view.x + view.width / 2 : 100,
-		y: anchor ? anchor.y + anchor.height / 2 : view ? view.y + view.height / 2 : 100,
-		...(anchor && { objectId: anchor.id }),
-	}];
-	setModelPointers(board.id, run, planning);
-	const heartbeat = setInterval(() => { if (active(run)) setModelPointers(board.id, run, planning); }, 6000);
-	heartbeat.unref();
 	try {
 		const session = board.sessions[run.worker];
 		const delegation = await dispatchToWorker({
@@ -196,15 +176,6 @@ async function executeCanvasRun(board, run, selection) {
 		if (result.nativeSessionId) board.sessions[run.worker] = { model: run.model, id: result.nativeSessionId };
 		const drawing = readDrawing(result.output);
 		const applied = applyCanvasActions(board, drawing?.actions, actor, { baseline, scope: selection.scope });
-		const tracks = new Map();
-		for (const event of applied) {
-			if (event.x == null || event.y == null) continue;
-			tracks.set(event.pointer, {
-				id: event.pointer, name: actor.name + ' · ' + event.label, x: event.x, y: event.y, objectId: event.objectId,
-				intent: event.action === 'add' || event.action === 'connect' ? 'draw' : 'move',
-			});
-		}
-		setModelPointers(board.id, run, [...tracks.values()]);
 		run.status = 'completed';
 		run.summary = typeof drawing.summary === 'string' && drawing.summary.trim() ? drawing.summary.trim().slice(0, 280) : '已应用画布操作。';
 		if (applied.length) store.addConversationMessage({
@@ -218,8 +189,6 @@ async function executeCanvasRun(board, run, selection) {
 			run.error = String(error.message || error).slice(0, 420);
 		}
 	} finally {
-		clearInterval(heartbeat);
-		if (run.status !== 'completed') setModelPointers(board.id, run, []);
 		run.finishedAt = nowIso();
 		store.bumpRevision('conversations');
 	}
@@ -231,7 +200,6 @@ export function cancelCanvasRun(id, runId) {
 	if (!run) throw new CanvasError(404, '未找到画布任务。');
 	if (active(run)) {
 		run.status = 'cancelled';
-		setModelPointers(board.id, run, []);
 		if (run.delegationId) cancelDelegation(run.delegationId);
 		store.bumpRevision('conversations');
 	}

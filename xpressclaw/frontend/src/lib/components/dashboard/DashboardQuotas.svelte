@@ -34,10 +34,11 @@
 		const fmt = (n: number) =>
 			balance.unit === 'usd'
 				? `$${n.toFixed(2)}`
-				: `${n.toLocaleString(undefined, { maximumFractionDigits: 2 })}${balance.unit === 'credits' ? ' cr' : ''}`;
+				: `${n.toLocaleString(undefined, { maximumFractionDigits: 2 })}${balance.unit === 'credits' ? ' 积分' : ''}`;
+		if (balance.unlimited) return '不限量';
 		if (balance.used != null && balance.limit != null) return `${fmt(balance.used)} / ${fmt(balance.limit)}`;
-		if (balance.remaining != null) return `${fmt(balance.remaining)} left`;
-		if (balance.used != null) return `${fmt(balance.used)} used`;
+		if (balance.remaining != null) return `${fmt(balance.remaining)}`;
+		if (balance.used != null) return `已用 ${fmt(balance.used)}`;
 		return '—';
 	}
 
@@ -88,6 +89,12 @@
 				</button>
 			</div>
 		</div>
+
+		{#if usageStore.error}
+			<p class="text-xs text-amber-700 dark:text-amber-400">刷新失败，当前显示上次读数。</p>
+		{:else if usageStore.routing}
+			<p class="text-xs text-muted-foreground">{usageStore.routing.advice}</p>
+		{/if}
 
 		{#if deferredAutomations.length > 0}
 			<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs">
@@ -148,16 +155,16 @@
 											<span class="truncate text-foreground/90">{win.label}</span>
 											<span class="flex shrink-0 items-center gap-2 font-mono text-[10px] tabular-nums">
 												{#if pace}<span class={pace.cls}>{pace.text}</span>{/if}
-												{#if reset}<span class="text-muted-foreground">resets {reset}</span>{/if}
+												{#if reset}<span class="text-muted-foreground">{reset === 'now' ? '待刷新' : reset + ' 后重置'}</span>{/if}
 												<span class="font-semibold {toneTextClass(win.tone)}">
-													{pct == null ? '—' : `${Math.round(pct)}% ${displayMode === 'remaining' ? 'left' : 'used'}`}
+													{pct == null ? '—' : `${pct > 0 && pct < 1 ? '<1' : pct < 100 && pct > 99 ? '>99' : Math.round(pct)}% ${displayMode === 'remaining' ? '剩余' : '已用'}`}
 												</span>
 											</span>
 										</div>
 										<div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-muted">
 											<div
 												class="h-full rounded-full {toneBarClass(win.tone)}"
-												style:width={`${Math.max(0, Math.min(100, win.used_pct ?? 0))}%`}
+												style:width={`${Math.max(0, Math.min(100, pct ?? 0))}%`}
 											></div>
 										</div>
 									</div>
@@ -169,7 +176,7 @@
 							<div class="mt-2.5 flex flex-wrap gap-3 border-t border-border/60 pt-2 text-[11px]">
 								{#each balances as bal (bal.id)}
 									<span class="text-muted-foreground">
-										{bal.label}: <strong class="font-mono text-foreground">{formatBalance(bal)}</strong>
+										{bal.label} <strong class="font-mono text-foreground">{formatBalance(bal)}</strong>
 									</span>
 								{/each}
 							</div>

@@ -89,7 +89,7 @@
 		if (!fields) return 'Cron · ' + item.cron;
 		return (fields.days === '*' ? '每天' : fields.days.split(',').map((v) => '周' + weekdays[Number(v)]).join('、')) + ' ' + fields.time;
 	}
-	function labelTarget(id: string) { return targets.find((entry) => entry.id === id)?.title || id; }
+	function labelTarget(id: string) { return id === 'conv-codex-main' ? '旧任务记录' : targets.find((entry) => entry.id === id)?.title || id; }
 	function openForm(item?: Schedule) {
 		editing = item?.id || '';
 		formOpen = true;
@@ -100,7 +100,7 @@
 		time = fields?.time || '09:00'; days = fields && fields.days !== '*' ? fields.days.split(',').map(Number) : [1];
 		rawCron = item?.cron || '0 9 * * *';
 		once = parts(item?.run_at || new Date(Date.now() + 3_600_000).toISOString(), zone);
-		conversation = item?.conversation_id || $page.url.searchParams.get('conversation') || 'conv-codex-main';
+		conversation = item?.conversation_id || $page.url.searchParams.get('conversation') || '';
 		selectedTitle = labelTarget(conversation); worker = item?.agent_id || '';
 		createKey = crypto.randomUUID(); query = ''; error = ''; notice = '';
 		void search('');
@@ -168,8 +168,8 @@
 					<label class="grid gap-1.5 text-sm">执行模型<select class={control} bind:value={worker}><option value="">跟随对话主控</option>{#each Object.entries(workers) as [id, label]}<option value={id}>{label}</option>{/each}</select></label>
 					<div class="grid gap-1.5 sm:col-span-2">
 						<label class="grid gap-1.5 text-sm">目标对话
-							<select class={control} bind:value={conversation} onchange={() => selectedTitle = labelTarget(conversation)}>
-								{#if !targets.some((row) => row.id === conversation)}<option value={conversation}>{selectedTitle || conversation}</option>{/if}
+							<select required class={control} bind:value={conversation} onchange={() => selectedTitle = labelTarget(conversation)}>
+								{#if !targets.some((row) => row.id === conversation)}<option value={conversation}>{selectedTitle || conversation || '选择接收结果的对话'}</option>{/if}
 								{#each targets as row}<option value={row.id}>{row.projectName ? row.projectName + ' / ' : ''}{row.title}</option>{/each}
 							</select>
 						</label>
@@ -191,7 +191,7 @@
 				<header class="flex flex-wrap items-start justify-between gap-2"><div><h2 class="font-semibold">{item.name}</h2><p class="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground"><Timer size={13}/>{timing(item)} · {item.timezone}</p></div>
 					<span class="text-xs text-muted-foreground">{done ? '已触发' : item.enabled ? '已启用' : '已暂停'}</span></header>
 				<p class="line-clamp-2 whitespace-pre-wrap text-sm">{item.title}</p>
-				<p class="text-xs text-muted-foreground">{item.agent_id ? workers[item.agent_id] || item.agent_id : '跟随对话主控'} · <a class="underline" href={'/conversations/' + encodeURIComponent(item.conversation_id)}>{labelTarget(item.conversation_id)}</a>{#if item.next_run} · 下次 {dateLabel(item.next_run, item.timezone)}{/if}</p>
+				<p class="text-xs text-muted-foreground">{item.agent_id ? workers[item.agent_id] || item.agent_id : '跟随对话主控'} · <a class="underline" href={'/conversations/' + encodeURIComponent(item.conversation_id) + (item.conversation_id === 'conv-codex-main' ? '?archive=1' : '')}>{labelTarget(item.conversation_id)}</a>{#if item.next_run} · 下次 {dateLabel(item.next_run, item.timezone)}{/if}</p>
 				<div class="flex flex-wrap gap-2">
 					<button type="button" class={smallButton} disabled={busy || done} onclick={() => trigger(item.id)}><Play size={12}/>立即运行</button>
 					{#if !done}
@@ -202,7 +202,7 @@
 				</div>
 				{#if expanded === item.id}
 					<div class="space-y-2 border-t border-border pt-3 text-xs">
-						{#each runs as run (run.id)}<div><a class="underline" href={'/conversations/' + encodeURIComponent(run.conversation_id)}>{dateLabel(run.created_at, item.timezone)}</a> · {run.reason === 'manual' ? '手动' : '按时调度'} · {states[run.status] || run.status}{#if run.error}<p class="mt-1 text-destructive">{run.error}</p>{/if}</div>
+						{#each runs as run (run.id)}<div><a class="underline" href={'/conversations/' + encodeURIComponent(run.conversation_id) + (run.conversation_id === 'conv-codex-main' ? '?archive=1' : '')}>{dateLabel(run.created_at, item.timezone)}</a> · {run.reason === 'manual' ? '手动' : '按时调度'} · {states[run.status] || run.status}{#if run.error}<p class="mt-1 text-destructive">{run.error}</p>{/if}</div>
 						{:else}<p class="text-muted-foreground">暂无运行记录。</p>{/each}
 					</div>
 				{/if}

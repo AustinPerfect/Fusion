@@ -17,6 +17,6 @@ if ! curl -fsS --max-time 1 "$BASE_URL/api/health" >/dev/null 2>&1; then
   curl -fsS --max-time 1 "$BASE_URL/api/health" >/dev/null
 fi
 if [[ "${1:-}" != --browser && -x "$BIN_DIR/FusionWindow" ]]; then
-  exec "$BIN_DIR/FusionWindow" "$BASE_URL/conversations/conv-codex-main"
+  exec "$BIN_DIR/FusionWindow" "$BASE_URL/conversations/new"
 fi
-exec open "$BASE_URL/dashboard"
+exec open "$BASE_URL/conversations/new"

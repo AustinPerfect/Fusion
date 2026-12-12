@@ -38,4 +38,4 @@ if ! ready; then
     exit 1
   fi
 fi
-printf '%s/projects\n' "$BASE"
+printf '%s/conversations/new\n' "$BASE"

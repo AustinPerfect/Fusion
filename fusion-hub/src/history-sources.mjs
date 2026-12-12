@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { describeActivity, isToolItem, itemActivity, safeText } from './activities.mjs';
+import { dispatchReceipts } from './conversation-work.mjs';
 import { conversationId, isBackgroundPrompt } from './history-identity.mjs';
 import { codexLineageLines } from './codex-history-lineage.mjs';
 import fs from 'node:fs';
@@ -14,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { createZstdDecompress } from 'node:zlib';
 import { executables } from './executables.mjs';
 import { importClaudeHistory } from './claude-history.mjs';
+import { originalMessageImages } from './attachments.mjs';
 
 const home = os.homedir();
 const codexRoot = process.env.FUSION_HISTORY_CODEX_DIR || process.env.CODEX_HOME || path.join(home, '.codex');
@@ -93,7 +95,6 @@ function rpc(binary, args, notify = () => {}) {
 
 function userContent(content) {
 	const texts = [];
-	let attachments = 0;
 	for (const block of content ?? []) {
 		if (['text', 'input_text'].includes(block.type) && typeof block.text === 'string') {
 			const value = block.text;
@@ -101,16 +102,15 @@ function userContent(content) {
 				const after = value.split('</environment_context>').at(-1)?.trim();
 				if (after && after !== value.trim() && value.includes('</environment_context>')) texts.push(after);
 			} else texts.push(value);
-		} else if (['image', 'localImage', 'input_image', 'audio', 'input_audio'].includes(block.type)) {
-			attachments += 1;
 		}
 	}
-	return { text: texts.join('\n').trim(), attachments };
+	const { count, images } = originalMessageImages(content);
+	return { text: texts.join('\n').trim(), attachments: count, images };
 }
 
-function append(items, role, text, at = null, attachments = 0) {
+function append(items, role, text, at = null, attachments = 0, images = []) {
 	if (typeof text !== 'string' || (!text.trim() && !attachments)) return null;
-	const row = { role, text, at, attachments };
+	const row = { role, text, at, attachments, ...(images.length ? { images } : {}) };
 	items.push(row);
 	return row;
 }
@@ -132,24 +132,30 @@ function collectActivity(trace, item, at) {
 	const status = ['failed', 'declined', 'error'].includes(String(payload.status).toLowerCase()) ? 'failed' : 'completed';
 	trace.activities.set(item.id, { ...details, id: item.id, at, updatedAt: at, status });
 	if (payload.pluginId) trace.plugins.add(safeText(payload.pluginId, 140));
-	if (/fusion_(?:dispatch|dispatch_parallel|review|status)$/.test(payload.tool ?? '') && payload.result) {
+	if (/fusion_(?:dispatch|dispatch_parallel|review|status)$/.test(payload.tool ?? '') && payload.result
+		&& (!payload.server || ['fusion-hub','fusion_hub'].includes(payload.server))) {
 		const proof = JSON.stringify(payload.result).slice(0, 24_000);
 		for (const match of proof.matchAll(/\b(?:dlg|review)_[a-z0-9]+_[a-f0-9]{6}\b/g)) {
 			const id = match[0];
 			trace.workIds.add(id);
-			if (/fusion_dispatch(?:_parallel)?$/.test(payload.tool) && id.startsWith('dlg_')) trace.originWorkIds.add(id);
+			if (/fusion_dispatch(?:_parallel)?$/.test(payload.tool) && id.startsWith('dlg_')
+				&& (proof.includes('任务 ID: \`' + id + '\` | 模型:') || proof.includes('ID: \`' + id + '\`）') || proof.includes('ID: \`' + id + '\`)'))) trace.originWorkIds.add(id);
 			if (payload.tool.endsWith('fusion_review') && payload.arguments?.action === 'start' && id.startsWith('review_')) trace.originWorkIds.add(id);
 		}
 	}
 }
 
-const newTrace = () => ({ activities: new Map(), plugins: new Set(), workIds: new Set(), originWorkIds: new Set() });
+const newTrace = () => ({ calls: new Set(), activities: new Map(), plugins: new Set(), workIds: new Set(), originWorkIds: new Set() });
 
 function finishTrace(turn, trace) {
+	for (const message of turn) {
+		if (trace.model && message.role === 'assistant') message.model = trace.model;
+		if (trace.turnId) message.nativeTurnId = trace.turnId;
+	}
 	const anchor = turn.findLast((item) => item.role === 'assistant') || turn[0];
 	if (anchor && (trace.activities.size || trace.workIds.size)) {
 		anchor.trace = {
-			activities: [...trace.activities.values()].slice(-30), count: trace.activities.size,
+			activities: [...trace.activities.values()].slice(-120), count: trace.activities.size,
 			plugins: [...trace.plugins].slice(0, 25), workIds: [...trace.workIds].slice(-16),
 			originWorkIds: [...trace.originWorkIds],
 		};
@@ -161,10 +167,12 @@ function fromCodexTurns(turns) {
 	for (const turn of turns ?? []) {
 		const messages = [];
 		const trace = newTrace();
+		trace.model = turn.model;
+		trace.turnId = turn.id;
 		for (const item of turn.items ?? []) {
 			if (item.type === 'userMessage') {
-				const { text, attachments } = userContent(item.content);
-				append(messages, 'user', text, timestamp(turn.startedAt), attachments);
+				const { text, attachments, images } = userContent(item.content);
+				append(messages, 'user', text, timestamp(turn.startedAt), attachments, images);
 			} else if (item.type === 'agentMessage') {
 				append(messages, 'assistant', item.text, timestamp(item.phase === 'final_answer' ? turn.completedAt : null));
 			} else collectActivity(trace, item, timestamp(turn.completedAt));
@@ -193,7 +201,7 @@ async function* rolloutLines(file) {
 	}
 }
 
-async function fromCodexRollout(lines, logicalId = null) {
+export async function fromCodexRollout(lines, logicalId = null, ownOnly = false) {
 	const turns = [];
 	let turn = [];
 	let trace = newTrace();
@@ -201,35 +209,46 @@ async function fromCodexRollout(lines, logicalId = null) {
 	const finish = () => {
 		if (inherited) trace.originWorkIds.clear();
 		finishTrace(turn, trace);
-		if (turn.length) turns.push(turn);
+		if (turn.length && (!ownOnly || !inherited)) turns.push(turn);
 		turn = [];
 		trace = newTrace();
 	};
 	for await (const line of lines) {
 		if (!line.includes('"type":"response_item"') && !line.includes('"type":"event_msg"')
 			&& !line.includes('"type": "response_item"') && !line.includes('"type": "event_msg"')
+			&& !line.includes('"turn_context"')
 			&& !(logicalId && line.includes('"session_meta"'))) continue;
 		let record;
 		try { record = JSON.parse(line); } catch { continue; }
 		const item = record.payload;
+		if (record.type === 'response_item') {
+			for (const id of dispatchReceipts(trace.calls, item)) {
+				trace.workIds.add(id);
+				if (!inherited) trace.originWorkIds.add(id);
+			}
+		}
 		if (record.type === 'session_meta') {
 			finish();
 			inherited = logicalId !== (item?.session_id || item?.id);
+		} else if (record.type === 'turn_context') {
+			if (typeof item?.model === 'string') trace.model = item.model;
+			if (item?.turn_id) trace.turnId = item.turn_id;
 		} else if (record.type === 'event_msg') {
 			if (item?.type === 'task_started') {
 				finish();
+				trace.turnId = item.turn_id;
 			} else if (item?.type === 'thread_rolled_back' && Number.isSafeInteger(item.num_turns) && item.num_turns > 0) {
 				finish();
 				turns.splice(Math.max(0, turns.length - item.num_turns));
 			} else if (item?.type === 'item_completed' && item.item) collectActivity(trace, item.item, timestamp(record.timestamp));
 		} else if (item?.type === 'message' && item.role === 'user') {
-			const { text, attachments } = userContent(item.content);
-			append(turn, 'user', text, timestamp(record.timestamp), attachments);
+			const { text, attachments, images } = userContent(item.content);
+			append(turn, 'user', text, timestamp(record.timestamp), attachments, images);
 		} else if (item?.type === 'message' && item.role === 'assistant') {
 			append(turn, 'assistant', (item.content ?? []).filter((block) => block.type === 'output_text').map((block) => block.text).join('\n'), timestamp(record.timestamp));
 		} else if (isToolItem(item) && typeof (item.call_id || item.id) === 'string') {
 			const id = item.call_id || item.id;
-			if (!trace.activities.has(id) && item.type !== 'function_call' && item.type !== 'custom_tool_call') {
+			if (!trace.activities.has(id)) {
 				trace.activities.set(id, { ...itemActivity(item), id, at: timestamp(record.timestamp), status: 'completed' });
 			}
 		}
@@ -566,13 +585,13 @@ async function deliver(source, record, messages, publish) {
 		type: 'conversation', source, id: record.id, title: (record.title?.trim() || fallbackTitle || '未命名对话').slice(0, 160),
 		cwd: workspaceFor(record.cwd), archived: !!record.archived,
 		createdAt: timestamp(record.createdAt), updatedAt: timestamp(record.updatedAt),
-		signature: record.signature, sourceVersion: record.updated, historyStatus: record.historyStatus,
+		signature: record.signature, sourceVersion: record.updated, historyStatus: record.historyStatus, ...(source === 'codex' ? { attachmentFormat: 2 } : {}),
 		messages,
 	});
 }
 
 async function run(source, publish, options) {
-	const { live, target, known, background, fullScan } = options;
+	const { live, target, known, background, fullScan, continuations = {} } = options;
 	const hidden = new Set(background);
 	if (source === 'all' || source === 'codex') {
 		try {
@@ -599,6 +618,22 @@ async function run(source, publish, options) {
 				let reads = 0, deferred = 0;
 				for (const record of records) {
 					const id = conversationId('codex', record.id);
+					// Historical continuations can have their own physical thread ID.
+					// Keep the continuation separate. Never overlay its inherited transcript.
+					if (record.id in continuations && record.file) {
+						if (continuations[record.id] !== record.signature) {
+							try {
+								const header = await rolloutHeader(record.file);
+								if ((header?.session_id || header?.id) !== record.id) continue;
+								const lines = header.history_base
+									? (await codexLineageLines(record.file, id => files.get(id))).lines
+									: rolloutLines(record.file);
+								const items = await fromCodexRollout(lines, record.id, true);
+								await publish({ type: 'continuation', id: record.id, items, signature: record.signature });
+							} catch { /* Unavailable history will be retried by the next mirror. */ }
+						}
+						continue;
+					}
 					if (hidden.has(id) || isBackgroundPrompt(record.title)) {
 						if (!hidden.has(id)) await publish({ type: 'background', source: 'codex', id: record.id });
 						continue;

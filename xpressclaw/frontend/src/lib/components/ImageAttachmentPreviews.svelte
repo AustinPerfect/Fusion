@@ -1,4 +1,7 @@
 <script lang="ts">
+	import { tick } from 'svelte';
+	import { X } from '@lucide/svelte';
+
 	interface PreviewAttachment {
 		id?: string;
 		name: string;
@@ -11,11 +14,23 @@
 		attachments,
 		onremove,
 		message = false,
+		fusion = false,
 	}: {
 		attachments: PreviewAttachment[];
 		onremove?: (index: number) => void;
 		message?: boolean;
+		fusion?: boolean;
 	} = $props();
+	let openImage = $state<PreviewAttachment>();
+	let dialog = $state<HTMLDialogElement>();
+
+	async function enlarge(event: MouseEvent, image: PreviewAttachment) {
+		if (!fusion || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+		event.preventDefault();
+		openImage = image;
+		await tick();
+		dialog?.showModal();
+	}
 
 	function formatBytes(bytes: number | undefined): string {
 		if (bytes === undefined) return '';
@@ -46,7 +61,9 @@
 			{@const kind = artifactKind(attachment.mimeType)}
 			<div class="group relative overflow-hidden rounded-lg border border-border/70 bg-background/50">
 				{#if !attachment.mimeType || attachment.mimeType.startsWith('image/')}
-					<a href={attachment.src} target="_blank" rel="noopener noreferrer" aria-label="Open {attachment.name || `image ${index + 1}`}" class="block">
+					<a href={attachment.src} target="_blank" rel="noopener noreferrer"
+						aria-label={fusion ? '查看图片 ' + attachment.name : 'Open ' + (attachment.name || `image ${index + 1}`)}
+						onclick={(event) => void enlarge(event, attachment)} class="block">
 						<img
 							src={attachment.src}
 							alt={attachment.name || `Attached image ${index + 1}`}
@@ -73,11 +90,22 @@
 					<button
 						type="button"
 						onclick={() => onremove?.(index)}
-						aria-label="Remove {attachment.name || `image ${index + 1}`}"
+						aria-label={fusion ? '移除图片 ' + attachment.name : 'Remove ' + (attachment.name || `image ${index + 1}`)}
 						class="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-xs text-white opacity-90 transition-opacity hover:bg-black group-hover:opacity-100"
 					>×</button>
 				{/if}
 			</div>
 		{/each}
 	</div>
+{/if}
+
+{#if openImage}
+	<dialog bind:this={dialog} aria-label={openImage.name} onclose={() => { openImage = undefined; }}
+		class="w-fit max-w-[94vw] overflow-hidden rounded-lg border border-border bg-background p-0 text-foreground shadow-xl backdrop:bg-black/60">
+		<div class="flex items-center justify-between gap-4 border-b border-border px-3 py-2">
+			<span class="truncate text-sm">{openImage.name}</span>
+			<button type="button" class="rounded-md p-1 hover:bg-muted" aria-label="关闭图片预览" onclick={() => dialog?.close()}><X size={16} /></button>
+		</div>
+		<img src={openImage.src} alt={openImage.name} class="max-h-[78vh] max-w-[94vw] object-contain" />
+	</dialog>
 {/if}

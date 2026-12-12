@@ -329,16 +329,16 @@
 				<article data-fusion-workflow class="space-y-4 rounded-lg border border-border bg-card p-4">
 					<div class="flex flex-wrap items-start justify-between gap-3">
 						<div>
-							<h3 class="text-base font-semibold">独立复核</h3>
-							<p class="mt-1 text-sm text-muted-foreground">两个模型独立判断，由 Codex 汇总结论、分歧和依据。</p>
+							<h3 class="text-base font-semibold">双模型核对</h3>
+							<p class="mt-1 text-sm text-muted-foreground">Antigravity 和 DeepSeek 分别检查同一个问题，Codex 汇总它们的结论、分歧和依据。</p>
 						</div>
-						<a href="/dashboard?tab=reviews" class="rounded-md border border-border px-3 py-1.5 text-sm font-medium hover:bg-accent">打开独立复核</a>
+						<a href="/dashboard?tab=reviews" class="rounded-md border border-border px-3 py-1.5 text-sm font-medium hover:bg-accent">打开双模型核对</a>
 					</div>
 					<div>
 						<label class="flex w-fit cursor-pointer items-center gap-2 text-sm font-medium">
 							<input type="checkbox" class="h-4 w-4 accent-primary" checked={fusionOptions.autoReview} disabled={savingAutoReview}
 								onchange={(event) => void setAutoReview(event.currentTarget.checked)} />
-							允许 AI 按需运行独立复核
+							允许 AI 按需运行双模型核对
 						</label>
 						<p class="mt-1 text-xs text-muted-foreground">第二份独立判断可能改变结论或发现重要遗漏时，Codex 才会发起，并把理由记在任务中。</p>
 						{#if fusionOptionsError}<p role="alert" class="mt-1 text-xs text-destructive">{fusionOptionsError}</p>{/if}

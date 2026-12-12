@@ -1,23 +1,20 @@
 <script lang="ts">
-	import { ArrowUp, Copy, Layers, Lock, MousePointer2, Scan, Sparkles, Unlock } from '@lucide/svelte';
+	import { ArrowUp, Copy, Layers, Lock, Scan, Sparkles, Unlock } from '@lucide/svelte';
 	import { colors, runActive, shapeNames, tones, workerNames } from '$lib/fusion-canvas';
-	import type { CanvasAction, CanvasBoard, CanvasEdit, CanvasLink, CanvasPointer, CanvasShape } from '$lib/fusion-canvas';
+	import type { CanvasAction, CanvasBoard, CanvasEdit, CanvasLink, CanvasShape } from '$lib/fusion-canvas';
 
 	let {
-		board, tab, selected, chosenLink, busy, pointers, pointerLimit, following, simulation, showCursors,
+		board, tab, selected, chosenLink, busy,
 		worker = $bindable(), prompt = $bindable(), scope = $bindable(),
-		onTab, onApply, onChoose, onCenter, onDuplicate, onFitSelection, onFollow, onSimulate, onToggleCursors, onDraw, onCancel,
+		onTab, onApply, onChoose, onCenter, onDuplicate, onFitSelection, onDraw, onCancel,
 	}: {
 		board: CanvasBoard; tab: 'ai' | 'objects'; selected: CanvasShape[]; chosenLink?: CanvasLink; busy: boolean;
-		pointers: CanvasPointer[]; pointerLimit: number; following: string; simulation: boolean; showCursors: boolean;
 		worker: string; prompt: string; scope: 'canvas' | 'selection';
 		onTab: (value: 'ai' | 'objects') => void; onApply: (actions: CanvasAction[]) => void;
 		onChoose: (id: string, extend: boolean) => void; onCenter: (event: CanvasEdit) => void; onDuplicate: () => void; onFitSelection: () => void;
-		onFollow: (id: string) => void; onSimulate: (count: number) => void; onToggleCursors: () => void;
 		onDraw: () => void; onCancel: (id: string) => void;
 	} = $props();
 
-	let requestedPointers = $state(32);
 	const item = $derived(selected.length === 1 ? selected[0] : undefined);
 	const ids = $derived(new Set(selected.map((item) => item.id)));
 	const unlocked = $derived(selected.filter((item) => !item.locked));
@@ -76,31 +73,6 @@
 				<button type="submit" class="primary" disabled={!canDraw}><ArrowUp size={15} />绘制</button>
 			</div>
 		</form>
-
-		<section class="inspector-section">
-			<div class="section-heading">
-				<h3><MousePointer2 size={14} />并行指针</h3>
-				<span class="pointer-count" aria-label="画布指针数量">{pointers.length} / {pointerLimit}</span>
-			</div>
-			<label class="form-row">
-				<span>跟随</span>
-				<select aria-label="跟随画布指针" value={following} onchange={(event) => onFollow(event.currentTarget.value)}>
-					<option value="">自由浏览</option>
-					{#each pointers as pointer (pointer.id)}
-						<option value={pointer.id}>{pointer.name}</option>
-					{/each}
-				</select>
-			</label>
-			<div class="pointer-settings">
-				<button type="button" class="quiet" aria-pressed={showCursors} onclick={onToggleCursors}>{showCursors ? '隐藏指针' : '显示指针'}</button>
-				<select aria-label="演练指针数" bind:value={requestedPointers} disabled={simulation}>
-					{#each [8, 32, 80, pointerLimit] as count (count)}
-						<option value={count}>{count} 个</option>
-					{/each}
-				</select>
-				<button type="button" class="quiet" onclick={() => onSimulate(simulation ? 0 : requestedPointers)}>{simulation ? '停止演练' : '演练'}</button>
-			</div>
-		</section>
 
 		{#if board.runs.length}
 			<section class="inspector-section">
@@ -285,7 +257,7 @@
 	.inspector-tabs button[aria-pressed='true'] { background: hsl(var(--accent)); color: hsl(var(--foreground)); font-weight: 630; }
 	.inspector-section { padding: 14px; border-bottom: 1px solid hsl(var(--border)); }
 	.inspector-section :is(h3, .section-title) { display: flex; gap: 6px; align-items: center; font-size: 13px; font-weight: 650; }
-	.section-heading, .prompt-bottom, .form-row, .pointer-settings, .icon-actions, .run-heading { display: flex; gap: 7px; align-items: center; }
+	.section-heading, .prompt-bottom, .form-row, .icon-actions, .run-heading { display: flex; gap: 7px; align-items: center; }
 	.section-heading, .prompt-bottom { justify-content: space-between; }
 	.section-heading > span, .prompt-bottom > span, .form-row > span, .form-grid label span { color: hsl(var(--muted-foreground)); font-size: 11px; }
 	.prompt-bottom > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -302,9 +274,6 @@
 	.primary { padding-inline: 9px; background: hsl(var(--primary)); color: hsl(var(--primary-foreground)); border-color: transparent; }
 	.quiet:hover:not(:disabled), .arrange-controls button:hover:not(:disabled), .icon-button:hover { background: hsl(var(--accent)); }
 	.primary:disabled, button:disabled { opacity: .48; }
-	.pointer-count { font-variant-numeric: tabular-nums; }
-	.pointer-settings { margin-top: 8px; }
-	.pointer-settings select { flex: 1; }
 	.swatches, .arrange-controls, .properties-switches { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
 	.swatches button { width: 21px; height: 21px; border-radius: 50%; background: var(--swatch); border: 1px solid var(--swatch-border); }
 	.swatches button[aria-pressed='true'] { outline: 1px solid hsl(var(--ring)); outline-offset: 2px; }
