@@ -1,7 +1,7 @@
 const trackedTypes = new Set([
 	'function_call', 'custom_tool_call', 'mcp_call', 'mcp_tool_call',
 	'web_search_call', 'web_search', 'computer_call', 'tool_search_call',
-	'command_execution', 'file_change', 'dynamic_tool_call',
+	'command_execution', 'file_change', 'dynamic_tool_call', 'sub_agent_activity',
 ]);
 
 export const isToolItem = (item) => trackedTypes.has(item?.type);
@@ -144,6 +144,12 @@ function integrationNamespace(namespace) {
 }
 
 export function itemActivity(item) {
+	if (item.type === 'sub_agent_activity') {
+		const action = ({ started: '启动', completed: '完成', failed: '失败', interrupted: '中断', stopped: '停止' })[item.kind] || '更新';
+		const label = [item.agent_path ?? item.agentPath, item.model, item.reasoning_effort ?? item.reasoningEffort]
+			.map(part => safeText(part, 60)).filter(Boolean).join(' · ');
+		return { ...describeActivity({ name: 'Codex 子 Agent ' + action + ' · ' + label, type: item.type }), nativeAgent: true };
+	}
 	return describeActivity({
 		name: item.name || item.tool, type: item.type, server: item.server || item.server_label || integrationNamespace(item.namespace),
 		args: item.arguments ?? item.input ?? (item.query ? { query: item.query } : null),

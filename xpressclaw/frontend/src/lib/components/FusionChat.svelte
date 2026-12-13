@@ -11,7 +11,8 @@
 	import { renderContent } from '$lib/formatMessage';
 	import FusionModelSettings from './FusionModelSettings.svelte';
 	import FusionQuota from './FusionQuota.svelte';
-	import { detectLead } from '$lib/fusionRouting';
+	import { detectLead, supported, type CodexChoice } from '$lib/fusionRouting';
+	import { modes } from '$lib/fusionPolicy';
 	import { usageStore } from '$lib/stores/usage.svelte';
 	import FusionActivityGroup, { readableModel } from './FusionActivityGroup.svelte';
 	import FusionActivityLog, { type FusionActivity } from './FusionActivityLog.svelte';
@@ -41,6 +42,7 @@
 		projectId?: string | null; projectName?: string | null;
 		liveCodex?: { id: string; model: string; activities: FusionActivity[]; generating: boolean }[];
 		imported: { label: string; source: string; syncedAt?: string; historyStatus?: 'index-only' | 'partial' } | null;
+		codexChoices?: CodexChoice[] | null;
 		models: { id: string; name: string; model: string; effort?: string | null; available: boolean; hasSession: boolean }[];
 		messages: ConversationMessage[]; messageCount?: number; hasEarlier: boolean; turns: Turn[]; reviews: ChatReview[]; linkedRuns: Run[];
 	};
@@ -56,6 +58,7 @@
 	};
 	const active = (status: string) => ['starting', 'queued', 'running', 'cancelling', 'reviewing', 'synthesizing'].includes(status);
 	let chat = $state<Snapshot | null>(null);
+	let quota = $state<ReturnType<typeof FusionQuota>>();
 	let draft = $state('');
 	let ready = $state(false);
 	let error = $state('');
@@ -93,8 +96,9 @@
 	let draftModels = $state<Record<string, Choice>>({});
 	let draftLead = $state('');
 	function chooseModel(worker: string, choice: Choice) {
+		const pin = worker === activeLead || (detecting && worker === chat?.lead);
 		if (isNew) {
-			if (worker === activeLead && chat) {
+			if (pin && chat) {
 				draftLead = worker;
 				chat.lead = worker;
 				saveComposerTarget(draftKey + '.lead', worker);
@@ -102,7 +106,7 @@
 			draftModels[worker] = { ...choice };
 			saveComposerTarget(draftKey + '.models', JSON.stringify(draftModels));
 		}
-		if (!isNew && worker === activeLead && detecting) void changeLead(worker);
+		if (!isNew && pin && detecting) void changeLead(worker);
 		const row = chat?.models.find(m => m.id === worker);
 		if (row) Object.assign(row, choice);
 	}
@@ -122,14 +126,20 @@
 	// Manual selections pin just this conversation until the user resumes detection.
 	let detecting = $derived(usageStore.smartDetection && !draftLead);
 	let autoPick = $derived(detecting && chat
-		? detectLead(chat.models, chat.lead, draft, images.length > 0, usageStore.routing) : undefined);
+		? detectLead(chat.models, chat.lead, draft, images.length > 0, usageStore.routing, usageStore.policy, chat.codexChoices) : undefined);
 	let activeLead = $derived(autoPick?.id ?? chat?.lead);
 	function resumeDetection() {
 		draftLead = '';
 		saveComposerTarget(draftKey + '.lead', '');
+		if (isNew && staleChoice) void load();
 		usageStore.setSmartDetection(true);
 	}
-	let matchingLead = $derived(chat?.models.find((model) => model.id === activeLead));
+	let baseLead = $derived(chat?.models.find((model) => model.id === activeLead));
+	let turnModel = $derived(autoPick?.id === 'codex-worker' && autoPick.model !== baseLead?.model
+		? { model: autoPick.model, effort: autoPick.effort } : undefined);
+	let matchingLead = $derived(baseLead && turnModel ? { ...baseLead, ...turnModel } : baseLead);
+	let staleChoice = $derived(matchingLead?.id === 'codex-worker' && !supported(matchingLead, chat?.codexChoices));
+	let creditWarning = $derived(matchingLead?.id === 'codex-worker' && usageStore.routing?.may_spend_credits);
 	let imageUnsupported = $derived(images.length > 0 && activeLead === 'deepseek-v4-1-flash');
 	let currentTurn = $derived(chat?.turns.findLast((turn) => active(turn.status)));
 	let roomTitle = $derived(chat?.title || (isNew ? '新对话' : '对话'));
@@ -187,7 +197,10 @@
 			}
 			if (!chat) error = '';
 			if (isNew) for (const entry of snapshot.models) {
-				if (draftModels[entry.id]) Object.assign(entry, draftModels[entry.id]);
+				const saved = draftModels[entry.id];
+				if (saved && (entry.id !== 'codex-worker' || draftLead === entry.id || supported(saved, snapshot.codexChoices))) {
+					Object.assign(entry, saved);
+				}
 			}
 			chat = isNew && snapshot.models.some((model) => model.id === draftLead && model.available)
 				? { ...snapshot, lead: draftLead } : snapshot;
@@ -281,7 +294,7 @@
 		const content = draft.trim();
 		const selectedImages = images;
 		if (!chat || chat.trashAt || sending || readingImages || selectingLead
-			|| (!content && !selectedImages.length) || imageUnsupported || currentTurn || !matchingLead?.available) return;
+			|| (!content && !selectedImages.length) || imageUnsupported || staleChoice || currentTurn || !matchingLead?.available) return;
 		sending = true;
 		error = '';
 		if (pending?.content !== content || pending.operation !== operation || pending.images !== selectedImages) {
@@ -294,8 +307,10 @@
 				saveComposerTarget(claimKey, id);
 				const response = await fetch('/api/fusion/chats', {
 					method: 'POST', headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ clientId: id, operation, prompt: content, images: selectedImages, lead: chat.lead, turnLead: activeLead, projectId: draftProject,
-						workerModels: Object.entries(draftModels).map(([worker, value]) => ({ worker, ...value })) }),
+					body: JSON.stringify({ clientId: id, operation, prompt: content, images: selectedImages, lead: chat.lead, turnLead: activeLead, turnModel, projectId: draftProject,
+						workerModels: Object.entries(draftModels)
+							.filter(([worker, value]) => worker !== 'codex-worker' || supported(value, chat?.codexChoices))
+							.map(([worker, value]) => ({ worker, ...value })) }),
 				});
 				const item = await response.json();
 				if (!response.ok || !item.id) throw new Error(item.error || '无法新建对话。');
@@ -310,7 +325,7 @@
 				await goto('/conversations/' + encodeURIComponent(item.id), { replaceState: true });
 				return;
 			}
-			await request(`/${operation}`, 'POST', { prompt: content, images: selectedImages, clientId: pending.clientId, turnLead: activeLead });
+			await request(`/${operation}`, 'POST', { prompt: content, images: selectedImages, clientId: pending.clientId, turnLead: activeLead, turnModel });
 			pending = null;
 			if (draft.trim() === content) draft = '';
 			if (images === selectedImages) images = [];
@@ -616,6 +631,11 @@
 							<span class="fusion-mark" aria-hidden="true"></span>
 							<h2>{isNew ? '今天想做什么？' : '继续对话'}</h2>
 								{#if isNew}<p class="text-sm text-muted-foreground">直接说需求，主控会按需分工。各模型都在这里汇报。</p>
+								{#if !usageStore.configured && !usageStore.smartDetection && usageStore.snapshot}
+									<button type="button" class="mt-2 text-xs text-primary" onclick={() => quota?.open()}>
+										设置智能检测 · 推荐{modes[usageStore.policy.mode]} ›
+									</button>
+								{/if}
 								<a href={draftProject ? '/projects?project=' + encodeURIComponent(draftProject) : '/history'}>查看已有对话 <span aria-hidden="true">↗</span></a>{/if}
 						</div>
 					{/if}
@@ -654,8 +674,8 @@
 								<div class="fusion-spacer"></div>
 								<button type="button" class="fusion-composer-token fusion-model-token"
 									aria-label="模型设置" aria-expanded={panel === 'models'} aria-controls={panelId}
-									title={matchingLead?.model || '模型设置'} onclick={(event) => openPanel('models', event.currentTarget)}>
-									<span>{matchingLead ? readableModel(matchingLead.model) : '模型设置'}{matchingLead?.effort ? ' · ' + (({low:'低', medium:'中', high:'高', xhigh:'极高', persistent:'持续', auto:'自动'} as Record<string, string>)[matchingLead.effort] || matchingLead.effort) : ''}</span>
+									title={turnModel ? '本轮轻量文字使用 ' + turnModel.model + '，不改变对话默认模型' : matchingLead?.model || '模型设置'} onclick={(event) => openPanel('models', event.currentTarget)}>
+									<span>{matchingLead ? readableModel(matchingLead.model) : '模型设置'}{matchingLead?.effort ? ' · ' + (({low:'低', medium:'中', high:'高', xhigh:'极高', ultra:'原生 Ultra', persistent:'原生持续', auto:'自动'} as Record<string, string>)[matchingLead.effort] || matchingLead.effort) : ''}</span>
 									<ChevronDown size={12} />
 								</button>
 								{#if currentTurn}
@@ -663,14 +683,19 @@
 										disabled={stopping} onclick={() => void stop(currentTurn!.id)}><Square size={13} fill="currentColor" /></button>
 								{:else}
 									<button type="submit" class="fusion-send" aria-label={sending ? '正在发送' : '发送'} title="发送"
-										disabled={sending || readingImages || selectingLead || (!draft.trim() && !images.length) || imageUnsupported || !matchingLead?.available}><ArrowUp size={19} strokeWidth={2.2} /></button>
+										disabled={sending || readingImages || selectingLead || (!draft.trim() && !images.length) || imageUnsupported || staleChoice || !matchingLead?.available}><ArrowUp size={19} strokeWidth={2.2} /></button>
 								{/if}
 							</div>
+							{#if staleChoice}
+								<p class="px-3 pb-2 text-xs text-muted-foreground" role="status">当前 Codex 目录中没有此模型或档位，请在「模型设置」重新选择。</p>
+							{:else if creditWarning}
+								<p class="px-3 pb-2 text-xs text-muted-foreground" role="status">仍有可用积分，本轮继续使用 GPT 可能消耗积分。</p>
+							{/if}
 							{#if imageUnsupported}<p class="px-3 pb-2 text-xs text-muted-foreground" role="status">发图片时请选 Codex 或 Antigravity。豆包 CLI 当前只接收文字。</p>{/if}
 						</div>
 						<div class="fusion-compose-foot">
 							<span title={chat.workspace}><FolderOpen size={12} />{workspaceName}</span>
-							<FusionQuota lead={activeLead} targets={chat.models} disabled={selectingLead || sending}
+							<FusionQuota bind:this={quota} lead={activeLead} targets={chat.models} disabled={selectingLead || sending}
 								{detecting} {resumeDetection} switchTo={(id) => void changeLead(id)} />
 							<kbd>Shift ↵ 换行</kbd>
 						</div>

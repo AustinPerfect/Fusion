@@ -117,19 +117,19 @@ function append(items, role, text, at = null, attachments = 0, images = []) {
 
 function collectActivity(trace, item, at) {
 	const payload = item.type === 'Extension' && item.data ? { ...item, ...item.data } : item;
-	const rawKind = payload.kind || payload.type;
+	const rawKind = /^(?:SubAgentActivity|subAgentActivity|sub_agent_activity)$/.test(payload.type) ? 'sub_agent_activity' : payload.kind || payload.type;
 	const type = rawKind === 'Extension' && payload.query ? 'web_search' : String(rawKind).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
 	if (!isToolItem({ type }) || typeof item.id !== 'string') return;
 	const parsedReads = Array.isArray(item.parsed_cmd) ? item.parsed_cmd.filter((entry) => entry.type === 'read').map((entry) => entry.path) : [];
 	const changes = payload.changes;
 	const files = Array.isArray(changes) ? changes.map((change) => change.path) : Object.keys(changes ?? {});
-	const details = describeActivity({
+	const details = type === 'sub_agent_activity' ? itemActivity({ ...payload, type }) : describeActivity({
 		name: payload.name || payload.tool, server: payload.server, type,
 		args: payload.arguments ?? (payload.query ? { query: payload.query } : null), command: payload.command,
 		files: [...files, ...parsedReads], action: payload.action,
 	});
 	if (parsedReads.length && !details.categories.includes('file_read')) details.categories.push('file_read');
-	const status = ['failed', 'declined', 'error'].includes(String(payload.status).toLowerCase()) ? 'failed' : 'completed';
+	const status = ['failed', 'declined', 'error'].includes(String(payload.status ?? payload.kind).toLowerCase()) ? 'failed' : 'completed';
 	trace.activities.set(item.id, { ...details, id: item.id, at, updatedAt: at, status });
 	if (payload.pluginId) trace.plugins.add(safeText(payload.pluginId, 140));
 	if (/fusion_(?:dispatch|dispatch_parallel|review|status)$/.test(payload.tool ?? '') && payload.result
@@ -147,6 +147,14 @@ function collectActivity(trace, item, at) {
 
 const newTrace = () => ({ calls: new Set(), activities: new Map(), plugins: new Set(), workIds: new Set(), originWorkIds: new Set() });
 
+// Long native Ultra turns often exceed the ordinary activity window.
+function recentActivities(activities) {
+	const rows = [...activities.values()];
+	const keep = new Set(rows.filter(a => a.nativeAgent).slice(-40));
+	for (let i = rows.length - 1; i >= 0 && keep.size < 120; i--) keep.add(rows[i]);
+	return rows.filter(row => keep.has(row));
+}
+
 function finishTrace(turn, trace) {
 	for (const message of turn) {
 		if (trace.model && message.role === 'assistant') message.model = trace.model;
@@ -155,7 +163,7 @@ function finishTrace(turn, trace) {
 	const anchor = turn.findLast((item) => item.role === 'assistant') || turn[0];
 	if (anchor && (trace.activities.size || trace.workIds.size)) {
 		anchor.trace = {
-			activities: [...trace.activities.values()].slice(-120), count: trace.activities.size,
+			activities: recentActivities(trace.activities), count: trace.activities.size,
 			plugins: [...trace.plugins].slice(0, 25), workIds: [...trace.workIds].slice(-16),
 			originWorkIds: [...trace.originWorkIds],
 		};
@@ -302,7 +310,7 @@ async function openCodexReader() {
 	}
 }
 
-async function codexCandidates({ live, target }) {
+async function codexCandidates({ live, target, continuations }) {
 	if (!fs.existsSync(codexRoot)) return { candidates: [], reader: null };
 	const database = fs.readdirSync(codexRoot).filter((name) => /^state_\d+\.sqlite$/.test(name))
 		.sort((a, b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]))[0];
@@ -317,7 +325,7 @@ async function codexCandidates({ live, target }) {
 				indexed.add(row.id);
 				indexedPaths.add(row.rollout_path?.replace(/\.zst$/, ''));
 				if (rootSources.has(row.source) && sessionPattern.test(row.id)) {
-					if (target && conversationId('codex', row.id) !== target) continue;
+					if (target && conversationId('codex', row.id) !== target && !(row.id in continuations)) continue;
 					candidates.set(row.id, {
 						sourceKind: row.source, catalogued: true,
 						id: row.id, file: byPath.get(row.rollout_path?.replace(/\.zst$/, '')) || byLogicalId.get(row.id), title: row.title, cwd: row.cwd,
@@ -339,7 +347,7 @@ async function codexCandidates({ live, target }) {
 	}
 	for (const [id, file] of byLogicalId) {
 		if (indexed.has(id) || indexedPaths.has(file.replace(/\.zst$/, ''))) continue;
-		if (target && conversationId('codex', id) !== target) continue;
+		if (target && conversationId('codex', id) !== target && !(id in continuations)) continue;
 		try {
 			const meta = await rolloutHeader(file);
 			if (meta?.id !== id || !rootSources.has(meta.source)) continue;
@@ -352,7 +360,7 @@ async function codexCandidates({ live, target }) {
 	}
 	for (const record of candidates.values()) {
 		const indexedTitle = titles.get(record.id)?.thread_name;
-		if (indexedTitle?.trim()) record.title = indexedTitle;
+		if (indexedTitle?.trim() && (!(record.id in continuations) || !record.title)) record.title = indexedTitle;
 	}
 	// Codex's filtered list only exposes a subset of compressed history on this installation.
 	// The local index fills those gaps; the App Server reconstructs visible turns when available.
@@ -595,7 +603,7 @@ async function run(source, publish, options) {
 	const hidden = new Set(background);
 	if (source === 'all' || source === 'codex') {
 		try {
-			const { candidates, reader: initialReader, files } = await codexCandidates({ live, target });
+			const { candidates, reader: initialReader, files } = await codexCandidates({ live, target, continuations });
 			let reader = initialReader;
 			let triedReader = !live;
 			const getReader = async () => {
@@ -610,7 +618,7 @@ async function run(source, publish, options) {
 				const records = candidates.map((record) => {
 					const stat = record.file ? fs.statSync(record.file, { throwIfNoEntry: false }) : null;
 					const updated = Math.max(Date.parse(timestamp(record.updatedAt) ?? '') || 0, stat?.mtimeMs || 0);
-					const fingerprint = [record.title, record.archived, stat?.size, stat?.mtimeMs, record.updatedAt];
+					const fingerprint = [record.title, record.archived, stat?.size, stat?.mtimeMs, record.updatedAt, 'native-activities-v1'];
 					if (record.file && /_[a-f0-9-]{36}\.jsonl(?:\.zst)?$/i.test(record.file)) fingerprint.push(path.basename(record.file).replace(/\.zst$/, ''));
 					const signature = createHash('sha256').update(JSON.stringify(fingerprint)).digest('hex');
 					return { ...record, file: stat ? record.file : null, signature, updated };
@@ -620,17 +628,26 @@ async function run(source, publish, options) {
 					const id = conversationId('codex', record.id);
 					// Historical continuations can have their own physical thread ID.
 					// Keep the continuation separate. Never overlay its inherited transcript.
-					if (record.id in continuations && record.file) {
+					if (record.id in continuations) {
+						if (!record.file) {
+							await publish({ type: 'skipped', source: 'codex', id: record.id, unavailable: true });
+							continue;
+						}
 						if (continuations[record.id] !== record.signature) {
 							try {
 								const header = await rolloutHeader(record.file);
-								if ((header?.session_id || header?.id) !== record.id) continue;
+								if ((header?.session_id || header?.id) !== record.id) throw new Error('续聊编号不匹配');
 								const lines = header.history_base
 									? (await codexLineageLines(record.file, id => files.get(id))).lines
 									: rolloutLines(record.file);
 								const items = await fromCodexRollout(lines, record.id, true);
-								await publish({ type: 'continuation', id: record.id, items, signature: record.signature });
-							} catch { /* Unavailable history will be retried by the next mirror. */ }
+								await publish({ type: 'continuation', id: record.id, items, signature: record.signature,
+									title: isBackgroundPrompt(record.title) ? null : record.title?.trim().slice(0, 160),
+									cwd: workspaceFor(record.cwd), archived: !!record.archived, version: record.updated,
+									updatedAt: [timestamp(record.updatedAt), items.findLast(row => row.at)?.at].filter(Boolean).sort().at(-1) });
+							} catch {
+								await publish({ type: 'skipped', source: 'codex', id: record.id, unavailable: true });
+							}
 						}
 						continue;
 					}

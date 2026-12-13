@@ -8,7 +8,8 @@ import readline from 'node:readline';
 import { nowIso, store, uid, WORKER_DEFINITIONS } from './state.mjs';
 import { getWorkspaceGitSummary } from './system.mjs';
 import { activityTitle, describeActivity, isToolItem, itemActivity, mergeInventory, upsertActivity } from './activities.mjs';
-import { executables } from './executables.mjs';
+import { executables, appServerCodex } from './executables.mjs';
+import { nativeReasoning } from './native-reasoning.mjs';
 import { workerSelection } from './model-options.mjs';
 import { buildPromptOffer } from './prompt-library.mjs';
 import { rememberBackgroundSession } from './history-import.mjs';
@@ -29,7 +30,7 @@ export function normalizeWorkerId(raw) {
 	return null;
 }
 
-function buildWorkerCommand(workerId, prompt, { workspace, resumeSessionId, model, effort, isolatedReview, canvasOnly, conversationId, delegationId, images, syncToCodex = false, ephemeralContinuation, advice }) {
+export function buildWorkerCommand(workerId, prompt, { workspace, resumeSessionId, model, effort, isolatedReview, canvasOnly, conversationId, delegationId, images, syncToCodex = false, ephemeralContinuation, advice }) {
 	if (workerId === 'antigravity') {
 		const bin = executables.agy;
 		const args = ['-p', prompt, '--output-format', 'stream-json', '--mode', isolatedReview || canvasOnly ? 'plan' : 'auto', '--add-dir', workspace];
@@ -61,22 +62,23 @@ function buildWorkerCommand(workerId, prompt, { workspace, resumeSessionId, mode
 	}
 
 	// codex-worker (explicitly pin real upstream model to avoid recursing into fusion-omni)
-	const installed = executables.codex;
+	const native = nativeReasoning(model, effort);
+	const installed = native ? appServerCodex : executables.codex;
 	const paired = path.resolve(import.meta.dirname, '../runtime/codex');
-	const bin = !process.env.FUSION_CODEX_BIN && !fs.existsSync(path.join(path.dirname(installed), 'codex-code-mode-host'))
+	const bin = !native && !process.env.FUSION_CODEX_BIN && !fs.existsSync(path.join(path.dirname(installed), 'codex-code-mode-host'))
 		&& fs.existsSync(paired) ? paired : installed;
 	const args = ['exec', '-C', workspace];
 	const resuming = Boolean(conversationId && resumeSessionId);
 	if (resuming) args.push('resume');
 	args.push('--json', '--skip-git-repo-check', '-m', model || 'gpt-6.2-sol');
 	const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
-	try {
+	if (!native) try {
 		args.push(...proxyRunConfig(delegationId, fs.readFileSync(path.join(home, 'config.toml'), 'utf8')));
 	} catch (error) {
 		if (error.code !== 'ENOENT') throw error;
 	}
 	if (conversationId && !isolatedReview && !canvasOnly) args.push(...fusionToolConfig(delegationId));
-	if (syncToCodex || ephemeralContinuation) {
+	if (!native && (syncToCodex || ephemeralContinuation)) {
 		const policy = advice ? leadInstructions + '\n本轮额度建议：' + advice : leadInstructions;
 		args.push('-c', 'developer_instructions=' + JSON.stringify(policy));
 	}
@@ -560,7 +562,8 @@ export async function dispatchToWorker({
 	const taskPrompt = contextBlock ? `${contextBlock}\n你的任务:\n${prompt}` : prompt;
 	let fullPrompt = offerPrompts ? `${taskPrompt}\n\n${buildPromptOffer()}` : taskPrompt;
 	const isLead = conversationTurnId && !parentDelegationId && !isolatedReview && !canvasOnly;
-	const [gitBefore, advice] = await Promise.all([getWorkspaceGitSummary(workspace), isLead ? quotaAdvice() : '']);
+	const native = workerId === 'codex-worker' && nativeReasoning(delegation.model, delegation.effort);
+	const [gitBefore, advice] = await Promise.all([getWorkspaceGitSummary(workspace), isLead && !native ? quotaAdvice() : '']);
 	if (delegation.status === 'cancelled') return delegation;
 	if (isLead && workerId !== 'codex-worker') {
 		if (advice) fullPrompt += '\n\n本轮额度建议：' + advice;

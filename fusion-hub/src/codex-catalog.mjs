@@ -10,6 +10,25 @@ export const FUSION_UPSTREAM_MODEL = 'gpt-6.2-sol';
 
 const INSTRUCTION_PLACEHOLDER = /\{\{\s*([\w.-]+)\s*\}\}/g;
 let latestOfficialModels = null;
+let officialFetchedAt = 0;
+let diskCatalog;
+function currentModels() {
+	const file = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'models_cache.json');
+	try {
+		const { mtimeMs, ino, size } = fs.statSync(file);
+		if (latestOfficialModels && mtimeMs <= officialFetchedAt) return latestOfficialModels;
+		if (diskCatalog?.file === file && diskCatalog.mtimeMs === mtimeMs && diskCatalog.ino === ino && diskCatalog.size === size) {
+			return diskCatalog.models;
+		}
+		const models = JSON.parse(fs.readFileSync(file, 'utf8')).models;
+		if (!Array.isArray(models)) throw new Error('Codex 模型目录不可用。');
+		diskCatalog = { file, mtimeMs, ino, size, models };
+		return models;
+	} catch (error) {
+		if (latestOfficialModels) return latestOfficialModels;
+		throw error;
+	}
+}
 
 const FUSION_OMNI_SYSTEM_PREAMBLE = `
 <fusion_omni_mode>
@@ -36,7 +55,7 @@ const FUSION_OMNI_SYSTEM_PREAMBLE = `
    - 复杂的网页或应用 UI 可由 Antigravity 的 Gemini Neon 主导设计和实现，Codex 负责功能接入和验收。
    - **审美与 UI**：**尽量不要让 GPT-6.2-Sol（自身或 \`codex-worker\`）主导重度视觉审美、整页配色与样式美化**（容易做成呆板方块）；Sol 可以负责基础功能结构或零星微调，涉及页面审美、视觉设计、配色、动效与 UI 美化的工作，**优先按场景分派给 \`deepseek-v4-1-flash\`（豆包 DeepSeek V4.1 Flash，响应极快、审美在线）或 \`antigravity\`（可按需选用 \`gemini-4-neon-*\` 或 \`gemini-4-hydrogen-*\`）**。
    - **PPT 制作**：**稍简单的 PPT 可以由 GPT（自身或 \`codex-worker\`）直接完成**；**大多数 PPT 优先交由 DeepSeek（\`deepseek-v4-1-flash\` / \`person-deepseek-v4-pro-ga-260813\`）完成**；需要复杂视觉编排时也可调用 \`antigravity\`（Hydrogen 或 Neon）。
-   - **视频制作**优先选 Antigravity 的 Gemini Neon。脚本、分镜和镜头提示词可按需由 DeepSeek 协助。
+   - **视频制作**优先选 Antigravity 的 Gemini Neon，也可根据任务需求和剩余额度，由 GPT-6.3 Astra 主导或参与视频制作、剪辑和成片优化。脚本、分镜和镜头提示词可按需由 DeepSeek 协助。
 2. **按需选型与定级**。参考 fusion_report_plan 返回的额度建议，有积分时 GPT 仍可用，不要仅因套餐用完要求切换。轻量任务优先考虑低成本的 DeepSeek，保留用户指定模型与项目例外。跟进工作沿用当前主对话。简单任务可直接完成，有明确收益时再组合模型。特别复杂的任务由 Codex 或 Antigravity 的 Gemini Neon 主导，按任务需要选择。Codex 负责总体判断、关键取舍与结果核验。DeepSeek 可协助范围清楚的子任务。
    - 常用 \`medium\` 或 \`high\`。DeepSeek 在子任务需要深度推理时可用 \`xhigh\`。Antigravity 日常使用 \`medium\` 或 \`high\` 并选相应后缀的模型。主控 Codex 档位由当前会话决定。
 2. **先发布分工计划**：调用 \`fusion_report_plan\` 并在 Codex 对话里清晰写出：**选用了哪些模型、各自的模型 ID 与推理等级、分别分配了什么子任务、为什么这么选**。
@@ -68,11 +87,10 @@ function normalizeModelForCustomCatalog(model) {
 	return clone;
 }
 
-export function listAvailablePrimaryModels() {
-	const cachePath = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'models_cache.json');
+// Unknown catalog and a known empty list have different meanings for automatic choices.
+export function readPrimaryModels() {
 	try {
-		const models = latestOfficialModels ?? JSON.parse(fs.readFileSync(cachePath, 'utf8')).models;
-		return models
+		return currentModels()
 			.filter((m) => m && m.slug && m.slug !== FUSION_VIRTUAL_SLUG && m.visibility === 'list')
 			.map((m) => ({
 				slug: m.slug,
@@ -82,8 +100,12 @@ export function listAvailablePrimaryModels() {
 				defaultEffort: m.default_reasoning_level,
 			}));
 	} catch {
-		return [{ slug: FUSION_UPSTREAM_MODEL, displayName: 'GPT-6.2-Sol', description: '默认主控模型' }];
+		return null;
 	}
+}
+
+export function listAvailablePrimaryModels() {
+	return readPrimaryModels() ?? [{ slug: FUSION_UPSTREAM_MODEL, displayName: 'GPT-6.2-Sol', description: '默认主控模型' }];
 }
 
 export function composeFusionCatalog(raw, upstreamSlug = FUSION_UPSTREAM_MODEL) {
@@ -126,6 +148,7 @@ export function composeFusionCatalog(raw, upstreamSlug = FUSION_UPSTREAM_MODEL) 
 export function mergeOfficialCodexCatalog(raw, upstreamSlug) {
 	const composed = composeFusionCatalog(raw, upstreamSlug);
 	latestOfficialModels = raw.models;
+	officialFetchedAt = Date.now();
 	return { ...raw, models: composed.models };
 }
 
@@ -145,8 +168,7 @@ export function catalogFromLegacyHub(raw) {
 }
 
 export function generateFusionModelCatalog(upstreamSlug = FUSION_UPSTREAM_MODEL) {
-	const cachePath = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'models_cache.json');
-	const raw = latestOfficialModels ? { models: latestOfficialModels } : JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+	const raw = { models: currentModels() };
 	const { models, upstreamModel } = composeFusionCatalog(raw, upstreamSlug);
 	const pending = FUSION_MODELS_PATH + '.pending';
 	fs.writeFileSync(pending, JSON.stringify({ models }, null, 2), { encoding: 'utf8', mode: 0o600 });

@@ -6,6 +6,9 @@ import {
 	type UsageWindow,
 } from '$lib/api';
 
+import { defaults, readPreferences, routingPolicy, type Preferences } from '../fusionPolicy';
+
+const POLICY_PREF = 'fusion.quota.policy.v1';
 const POLL_INTERVAL_MS = 60_000;
 const LEAD_PREF = 'fusion.quota.pickLead';
 const PREFS_STORAGE_KEY = 'xpressclaw.usage.preferences.v1';
@@ -149,6 +152,18 @@ class UsageStore {
 	private inFlight: Promise<void> | null = null;
 
 	smartDetection = $state(false);
+	prefs = $state<Preferences>({ ...defaults });
+	configured = $state(false);
+
+	get policy() {
+		return routingPolicy(this.prefs, this.accounts.find(a => a.provider === 'codex'), this.routing, this.now);
+	}
+
+	setPolicy(change: Partial<Preferences>) {
+		this.prefs = readPreferences(JSON.stringify({ ...this.prefs, ...change }));
+		this.configured = true;
+		try { localStorage.setItem(POLICY_PREF, JSON.stringify(this.prefs)); } catch { /* Session only. */ }
+	}
 
 	setSmartDetection(value: boolean) {
 		this.smartDetection = value;
@@ -189,7 +204,12 @@ class UsageStore {
 
 	subscribe(): () => void {
 		if (!this.prefsLoaded) {
-			try { this.smartDetection = localStorage.getItem(LEAD_PREF) === '1'; } catch { /* Keep manual selection. */ }
+			try {
+				this.smartDetection = localStorage.getItem(LEAD_PREF) === '1';
+				const stored = localStorage.getItem(POLICY_PREF);
+				this.prefs = readPreferences(stored);
+				this.configured = stored != null;
+			} catch { /* Keep manual selection. */ }
 			const prefs = loadPreferences();
 			this.displayMode = prefs.displayMode;
 			this.pinnedIds = prefs.pinnedIds;

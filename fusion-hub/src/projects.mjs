@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { conversationId } from './history-identity.mjs';
 import { nowIso, store, uid } from './state.mjs';
 import { antigravityProjects, codexProjects, doubaoProjects, localRoot, projectHome } from './project-sources.mjs';
 
@@ -107,12 +108,28 @@ export function syncProjects() {
 		const next = { ...current, projects: groupProjects(current, scanned) };
 		if (JSON.stringify(next) !== JSON.stringify(current) || !fs.existsSync(file)) saveConfig(next);
 		const changed = JSON.stringify(next) !== JSON.stringify(catalog)
-			|| scanned.some((source) => source.assignments.size > 0 && [...source.assignments].some(([id, membership]) => {
+			|| scanned.reduce((count, source) => count + source.assignments.size, 0) !== assignments.size
+			|| scanned.some(source => [...source.assignments].some(([id, membership]) => {
 				const old = assignments.get(id);
-				return membership.project !== old?.project || membership.cwd !== old?.cwd;
+				return !old || Object.keys(membership).some(key => membership[key] !== old[key]);
 			}));
 		catalog = next;
+		const previousAssignments = assignments;
 		assignments = new Map(scanned.flatMap((source) => [...source.assignments].map(([id, row]) => [id, { ...row, provider: source.provider }])));
+		// Retire the one-turn exception once Desktop has moved on. A later manual
+		// choice of the same lightweight model must be respected.
+		for (const room of Object.values(store.state.chatRooms)) {
+			const temporary = room.temporaryCodex;
+			const thread = room.sessions?.['codex-worker'];
+			if (!temporary || !thread) continue;
+			const id = conversationId('codex', thread);
+			const before = previousAssignments.get(id);
+			const after = assignments.get(id);
+			if (before?.model === temporary.model && before.effort === temporary.effort &&
+				after?.model && after.effort && (after.model !== temporary.model || after.effort !== temporary.effort)) {
+				delete room.temporaryCodex;
+			}
+		}
 		sourceIndex = new Map(catalog.projects.flatMap((entry) => entry.sources.map((source) => [aliasKey(source), entry])));
 		discovery = scanned.map(({ provider, available, error, projects, assignments }) => ({
 			provider, label: providers[provider], available, error: Boolean(error), projects: projects.length, knownSessions: assignments.size,
@@ -139,15 +156,37 @@ export function getProject(id) {
 	return catalog.projects.find((project) => project.id === id);
 }
 
+function nativeMembership(conversation) {
+	const native = conversation.imported?.continuationId || conversation.codexThreadId ||
+		(conversation.imported?.source === 'codex' && conversation.imported.nativeThreadId);
+	return (native && assignments.get(conversationId('codex', native))) || assignments.get(conversation.id);
+}
+
+export function nativeThreadSelection(threadId) {
+	const row = assignments.get(conversationId('codex', threadId));
+	return row && { model: row.model, effort: row.effort };
+}
+
+export function nativeSelection(conversation) {
+	const member = nativeMembership(conversation);
+	return member?.provider === 'codex' && /^gpt-/.test(member.model) && member.effort
+		? { model: member.model, effort: member.effort } : null;
+}
+
 export function projectFor(conversation) {
 	if (!conversation) return null;
 	if (Object.hasOwn(catalog.assignments, conversation.id)) return getProject(catalog.assignments[conversation.id]) ?? null;
 	const explicit = getProject(conversation.project_id);
 	if (explicit) return explicit;
-	const membership = assignments.get(conversation.id);
+	const membership = nativeMembership(conversation);
+	if (membership?.projectless) return null;
 	if (membership?.project) {
 		const project = sourceIndex.get(aliasKey({ provider: membership.provider, id: membership.project }));
 		if (project) return project;
+	}
+	if (membership?.primaryProject) {
+		const primary = sourceIndex.get('codex:' + membership.primaryProject);
+		if (primary) return primary;
 	}
 	const roomPath = store.state.chatRooms[conversation.id]?.workspace;
 	const importedPath = conversation.imported && (Object.hasOwn(conversation.imported, 'workspace')

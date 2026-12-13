@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { conversationId } from './history-identity.mjs';
+import { continuationOwner } from './conversation-work.mjs';
 import { nowIso, store } from './state.mjs';
 
 const starting = new Set();
@@ -53,6 +54,8 @@ function view(data) {
 function resolveImported(fusionId) {
 	const entry = store.state.conversations.find((row) => row.id === fusionId && row.imported?.source === 'codex');
 	if (!entry) throw bad('这条历史记录没有关联的 Codex 会话。', 404);
+	const current = store.state.chatRooms[fusionId]?.sessions?.['codex-worker'];
+	if (current && continuationOwner(store.state, current) === fusionId) return current;
 	if (threadPattern.test(entry.imported.nativeThreadId || '')) return entry.imported.nativeThreadId;
 	// Older imports only saved a derived ID. The native database can recover its exact source.
 	const codexHome = process.env.FUSION_HISTORY_CODEX_DIR || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');

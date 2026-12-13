@@ -1,4 +1,4 @@
-import { fusionToolConfig, leadInstructions } from './conversation-work.mjs';
+import { fusionToolConfig } from './conversation-work.mjs';
 import { invalidateUsage } from './usage.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -240,9 +240,8 @@ class CodexConnection {
 			throw fault(-32602, '请通过 ChatGPT 登录页面或设备码登录。');
 		}
 		const child = await this.ready();
-		if (['thread/start', 'thread/resume', 'thread/fork'].includes(method) && !params.developerInstructions) {
-			params = { ...params, developerInstructions: leadInstructions };
-		}
+		// Effort can change at turn/start. Do not pin an orchestration prompt on
+		// the native workbench thread before the user chooses the turn's model.
 		if (method === 'thread/list') params = { modelProviders: [], ...params };
 		if (method === 'thread/resume' || method === 'thread/fork') {
 			if (!params.threadId) throw fault(-32602, '请选择要继续的原生对话。');

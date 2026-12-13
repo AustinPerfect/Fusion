@@ -44,10 +44,11 @@ export function codexProjects() {
 	const global = fs.existsSync(metadata) ? readJson(metadata) : {};
 	const localAliases = global['app-server-project-id-by-legacy-project-id-by-host']?.local || {};
 	const oldIds = new Map(Object.entries(localAliases));
+	const projectless = new Set(Array.isArray(global['projectless-thread-ids']) ? global['projectless-thread-ids'] : []);
 	for (const p of Object.values(global['local-projects'] ?? {})) {
 		const id = oldIds.get(p?.id) || p?.id;
 		const entry = catalogEntry('codex', id, p?.name, Array.isArray(p?.rootPaths) ? p.rootPaths : []);
-		if (entry) projects.set(entry.id, entry);
+		if (entry) projects.set(entry.id, { ...entry, primaryRoot: localRoot(p.rootPaths?.[0]) });
 	}
 	for (const [id, value] of Object.entries(global['thread-project-assignments'] ?? {})) {
 		const project = oldIds.get(value?.projectId) || value?.projectId;
@@ -60,6 +61,7 @@ export function codexProjects() {
 			for (const row of rows) {
 				const entry = native.get(row.id) ?? catalogEntry('codex', row.id, row.name, []);
 				if (!entry) continue;
+				entry.primaryRoot ??= localRoot(row.path);
 				entry.roots = rootsOf([...entry.roots, row.path]);
 				native.set(row.id, entry);
 			}
@@ -74,13 +76,23 @@ export function codexProjects() {
 		}
 		const fields = columns(database, 'threads');
 		if (fields.has('id') && fields.has('cwd')) {
-			const query = 'SELECT id, cwd, ' + (fields.has('project_id') ? 'project_id' : 'NULL AS project_id') + ' FROM threads';
+			const optional = ['project_id', 'model', 'reasoning_effort'].filter(name => fields.has(name));
+			const query = 'SELECT ' + ['id', 'cwd', ...optional].join(', ') + ' FROM threads';
 			for (const row of database.prepare(query).iterate()) {
 				const id = conversationId('codex', row.id);
-				assignments.set(id, { project: row.project_id || assignments.get(id)?.project || null, cwd: localRoot(row.cwd) });
+				const project = row.project_id || assignments.get(id)?.project || null;
+				assignments.set(id, { project, cwd: localRoot(row.cwd), projectless: !project && projectless.has(row.id),
+					model: row.model, effort: row.reasoning_effort });
 			}
 		}
 	});
+	// Some Desktop versions leave threads.project_id empty and resolve membership by
+	// the first project root. Preserve the original root order before normalizing paths.
+	const primary = new Map();
+	for (const p of projects.values()) {
+		if (p.primaryRoot) primary.set(p.primaryRoot, primary.has(p.primaryRoot) ? null : p.id);
+	}
+	for (const member of assignments.values()) member.primaryProject = primary.get(member.cwd);
 	return { provider: 'codex', available: Boolean(db || fs.existsSync(metadata)), projects: [...projects.values()], assignments };
 }
 

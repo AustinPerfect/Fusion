@@ -1,6 +1,9 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
 import { promisify } from 'node:util';
-import { listAvailablePrimaryModels } from './codex-catalog.mjs';
+import { listAvailablePrimaryModels, readPrimaryModels } from './codex-catalog.mjs';
 import { store, WORKER_DEFINITIONS } from './state.mjs';
 
 const run = promisify(execFile);
@@ -86,10 +89,44 @@ async function loadProviderModels(worker) {
 	await entry.pending;
 }
 
-export function workerSelection(worker, preferences, forDispatch = false) {
+// Read only the top-level user choice. Never carry a provider, credential or
+// virtual Fusion model into a native session. Keep explicit Fusion settings.
+let previousConfig;
+function desktopDefault() {
+	try {
+		const file = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'config.toml');
+		const modified = fs.statSync(file).mtimeMs;
+		if (previousConfig?.file === file && previousConfig.modified === modified) return previousConfig.value;
+		const head = fs.readFileSync(file, 'utf8').split(/^\s*\[/m, 1)[0];
+		const model = /^\s*model\s*=\s*["'](gpt-[\w.-]+)["']/m.exec(head)?.[1];
+		const effort = /^\s*model_reasoning_effort\s*=\s*["'](\w+)["']/m.exec(head)?.[1];
+		const value = model && { model, effort };
+		previousConfig = { file, modified, value };
+		return value;
+	} catch { return null; }
+}
+
+// Only implicit defaults may fall back. Explicit selections remain visible for correction.
+export function codexChoices() {
+	return readPrimaryModels()?.map(m => option(m.slug, m.displayName, m.efforts ?? codexLevels, m.defaultEffort)) ?? null;
+}
+
+export function codexDefault(choices, configured, effort = 'medium') {
+	const desktop = choices?.find(c => c.id === configured?.model);
+	const choice = desktop ?? choices?.find(c => c.id === defaults['codex-worker'])
+		?? choices?.find(c => c.id.startsWith('gpt-')) ?? choices?.[0];
+	if (!choice) return { model: configured?.model || defaults['codex-worker'], effort: configured?.effort || effort };
+	const desired = desktop ? configured.effort : effort;
+	return { model: choice.id, effort: choice.efforts.includes(desired) ? desired : choice.defaultEffort };
+}
+
+export function workerSelection(worker, preferences, forDispatch = false, choices) {
 	const model = forDispatch && worker === 'antigravity' ? 'gemini-4-neon-high' : defaults[worker];
 	const effort = forDispatch && worker !== 'deepseek-v4-1-flash' ? 'high' : 'medium';
-	return preferences?.[worker] ?? store.state.nodeModels?.[worker] ?? { model, effort };
+	const saved = preferences?.[worker] ?? store.state.nodeModels?.[worker];
+	if (saved) return saved;
+	if (worker !== 'codex-worker') return { model, effort };
+	return codexDefault(choices === undefined ? codexChoices() : choices, forDispatch ? null : desktopDefault(), effort);
 }
 
 export async function modelSettings(preferences, forDispatch = false) {

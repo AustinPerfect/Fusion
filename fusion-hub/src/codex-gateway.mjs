@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { nativeReasoning } from './native-reasoning.mjs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { buildUpstreamUrl, decodeBodyBuffer, HOP_BY_HOP_HEADERS, readRawBody } from './codex-http.mjs';
@@ -11,7 +12,7 @@ const hub = 'http://127.0.0.1:' + Number(process.env.FUSION_PORT || 8935);
 function reply(res, status, message) {
 	if (res.destroyed) return;
 	res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-	res.end(JSON.stringify(status === 200 ? { status: 'ok', service: 'fusion-codex-gateway' } : { error: { message } }));
+	res.end(JSON.stringify(status === 200 ? { status: 'ok', service: 'fusion-codex-gateway', nativeReasoning: true } : { error: { message } }));
 }
 
 async function hubReady(signal) {
@@ -35,15 +36,22 @@ async function relay(req, res, url) {
 		}
 	}
 	headers.set('accept-encoding', 'identity');
-	const started = hubReady(signal);
 	const method = req.method || 'GET';
 	const catalog = method === 'GET' && /^\/codex-proxy\/(?:v1\/)?models$/.test(url.pathname);
 	if (catalog) headers.delete('if-none-match');
 	const body = ['GET', 'HEAD'].includes(method) ? undefined : await readRawBody(req);
 	if (signal.aborted) return;
 	const options = { method, headers, body, signal: catalog ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : signal, redirect: 'manual' };
+	// Native GPT Ultra / Persistent never visit the Hub, even when it is up.
+	// Keep the exact wire body (including compression) and relay agent traffic unchanged.
+	let parsed;
+	if (body?.length && headers.get('content-type')?.includes('application/json')) {
+		try { parsed = JSON.parse(decodeBodyBuffer(body, headers.get('content-encoding')).toString('utf8')); }
+		catch { /* Preserve the original body for the endpoint's own validation. */ }
+	}
+	const native = nativeReasoning(parsed?.model, parsed?.reasoning?.effort);
 	let upstream;
-	if (await started) {
+	if (!native && await hubReady(signal)) {
 		try {
 			upstream = await fetch(hub + url.pathname + url.search, options);
 		} catch (error) {
@@ -55,11 +63,8 @@ async function relay(req, res, url) {
 	const direct = !upstream;
 	if (direct) {
 		if (signal.aborted) return;
-		if (body?.length && headers.get('content-type')?.includes('application/json')) {
-			const parsed = JSON.parse(decodeBodyBuffer(body, headers.get('content-encoding')).toString('utf8'));
-			if (typeof parsed?.model === 'string' && parsed.model.startsWith('fusion-')) {
-				return reply(res, 503, 'Fusion 协作暂不可用。选择普通 GPT 模型可继续使用。');
-			}
+		if (typeof parsed?.model === 'string' && parsed.model.startsWith('fusion-')) {
+			return reply(res, 503, 'Fusion 协作暂不可用。选择普通 GPT 模型可继续使用。');
 		}
 		headers.delete('x-fusion-run');
 		upstream = await fetch(buildUpstreamUrl(url.pathname, url.search), options);

@@ -22,11 +22,11 @@
 		high: '高 · high',
 		xhigh: '极高 · xhigh',
 		max: '最大 · max',
-		ultra: '极致 · ultra',
-		persistent: '持续 · persistent',
+		ultra: '原生 Ultra',
+		persistent: '原生持续 · persistent',
 	};
 	const tips: Record<string, string> = {
-		'codex-worker': '支持 low / medium / high / xhigh / max / ultra / 持续（依模型而定），选「自动」由主控按任务难度分配。',
+		'codex-worker': 'Ultra 用原生多 Agent，可跨模型分工。持续以 GPT 自主推理为主，默认不派发。',
 		antigravity: '常用中或高，所选模型后缀对应推理档位，也可由主控自动选型。',
 		'deepseek-v4-1-flash': '常用中或高，特别复杂时可用极高或最大，选「自动」由主控按需分配。',
 	};

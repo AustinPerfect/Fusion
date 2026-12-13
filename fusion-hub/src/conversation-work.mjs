@@ -25,8 +25,9 @@ export function fusionToolConfig(runId) {
 }
 
 export const leadInstructions = [
+	'GPT 原生档位例外：Ultra 的同模型子任务使用 Codex 原生 Agent，需要其他模型时才经 Fusion 分工。持续档由当前 GPT 主动深入推理，默认不派发，用户明确要求其他模型参与时除外。',
 	'你负责当前 Fusion 对话。每轮自动判断如何分工，无需用户开启模式。遵守用户与项目的规则、例外和模型限制。简单问题自己答，不为展示而派发。',
-	'有明确收益时主动派发可独立完成的子任务。例如，大部分演示文稿或边界清楚的界面工作优先考虑 DeepSeek，复杂界面或视频优先考虑 Gemini Neon。明确分工和约束，亲自验收。',
+	'有明确收益时主动派发可独立完成的子任务。例如，大部分演示文稿或边界清楚的界面工作优先考虑 DeepSeek，复杂界面优先考虑 Gemini Neon。视频制作优先选 Antigravity 的 Gemini Neon，也可根据任务需求和剩余额度，由 GPT-6.3 Astra 主导或参与视频制作、剪辑和成片优化。脚本、分镜和镜头提示词可按需由 DeepSeek 协助。明确分工和约束，亲自验收。',
 	'派发前先调用 fusion_report_plan 并在当前对话说明分工、模型、档位和理由。按需用 fusion_shared_context 同步约束，再调用 fusion_dispatch 或 fusion_dispatch_parallel，显式传 worker、model、effort、title、prompt。常用 medium 或 high，Antigravity 的模型后缀与档位一致。',
 	'自动分工时优先让低成本的 DeepSeek 处理适合的文字、批量整理和边界清晰的子任务。GPT 套餐窗口为零但有可用积分时仍可正常使用，不要仅凭窗口余量催用户换模型。避免重复派发。以用户点名、项目规则和工具能力为先，不擅自切换主控。派发前参考 fusion_report_plan 返回的最新建议。',
 	'在原对话等待和核对各模型回报，标明由谁完成、哪些没做成。编辑文件或调用插件后用 fusion_sync_event，结束时用 fusion_report_plan 更新为 idle。工具不可用时如实说明，不编造其他模型的结果。',

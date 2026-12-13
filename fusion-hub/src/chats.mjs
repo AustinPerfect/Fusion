@@ -3,11 +3,11 @@ import fs from 'node:fs';
 import { store, nowIso, uid, WORKER_DEFINITIONS } from './state.mjs';
 import { cancelDelegation, dispatchToWorker, waitForDelegation } from './workers.mjs';
 import { createReview } from './reviews.mjs';
-import { modelSettings, validateWorkerSelection, workerSelection } from './model-options.mjs';
-import { conversationHistoryStatus, isBackgroundConversation, continuationMessages } from './history-import.mjs';
+import { modelSettings, validateWorkerSelection, workerSelection, codexChoices } from './model-options.mjs';
+import { conversationHistoryStatus, isBackgroundConversation, continuationMessages, visibleHistory } from './history-import.mjs';
 import { canonicalConversation, conversationSources, linksForView, workConversation } from './conversation-links.mjs';
 import { visibleConversationMessage } from './conversation-content.mjs';
-import { getProject, projectFor } from './projects.mjs';
+import { getProject, projectFor, nativeSelection } from './projects.mjs';
 import { currentCodexActivities } from './live-codex.mjs';
 import { saveUploads } from './attachments.mjs';
 import { activeAcpRuns } from './xpressclaw-models.mjs';
@@ -46,10 +46,11 @@ function chatSummary(conversation) {
 export function listChats(query, trash = false, projectId = undefined, limit = undefined) {
 	const search = query.trim().slice(0, 160).toLocaleLowerCase();
 	const config = linksForView();
-	const matching = new Set(store.state.conversations
+	const rows = store.state.conversations.map(visibleHistory);
+	const matching = new Set(rows
 		.filter((entry) => (visibleTitle(entry) || '').toLocaleLowerCase().includes(search))
 		.map((entry) => canonicalConversation(entry.id, config)));
-	return store.state.conversations
+	return rows
 		.filter((conversation) => conversation.id !== 'conv-codex-main' && Boolean(conversation.trashAt) === trash
 			&& !isBackgroundConversation(conversation)
 			&& (trash || canonicalConversation(conversation.id, config) === conversation.id)
@@ -101,7 +102,7 @@ export function createChat(body) {
 	if (requested?.roots[0] && fs.existsSync(requested.roots[0])) room.workspace = requested.roots[0];
 	try {
 		const run = operation === 'turns' ? sendChatMessage : startChatReview;
-		run(id, { prompt, clientId, images: body.images, turnLead: body.turnLead });
+		run(id, { prompt, clientId, images: body.images, turnLead: body.turnLead, turnModel: body.turnModel });
 	} catch (error) {
 		store.state.conversations.pop();
 		delete store.state.chatRooms[id];
@@ -259,8 +260,18 @@ function nativeCodexThreadId(conversation, config = linksForView()) {
 		?? null;
 }
 
+// Native thread metadata reflects the last run, including one-turn automatic choices.
+export function roomPreferences(conversation, room, native = nativeSelection(conversation)) {
+	const temporary = room.temporaryCodex;
+	const choice = temporary && temporary.model === native?.model && temporary.effort === native?.effort
+		? temporary.previous : native;
+	if (!choice || room.modelSettings?.['codex-worker']) return room.modelSettings;
+	return { ...room.modelSettings, 'codex-worker': choice };
+}
+
 export function chatSnapshot(id, beforeId = Infinity, beforeSource = id, projectId = null) {
-	const { conversation, room } = openRoom(id);
+	const { conversation: stored, room } = openRoom(id);
+	const conversation = visibleHistory(stored);
 	if (id === 'new' && projectId) {
 		const target = getProject(projectId);
 		if (!target) throw new ChatError(404, '这个项目已不可用，请重新选择。');
@@ -283,15 +294,17 @@ export function chatSnapshot(id, beforeId = Infinity, beforeSource = id, project
 	const { source, label, archived, syncedAt, historyStatus } = conversation.imported ?? {};
 	const nativeThreadId = nativeCodexThreadId(conversation, config);
 	const project = id === 'new' ? getProject(projectId) : projectFor(conversation);
+	const choices = codexChoices();
 	return {
 		id, title: visibleTitle(conversation), trashAt: conversation.trashAt ?? null, protected: protectedConversation(conversation),
 		projectId: project?.id ?? null, projectName: project?.name ?? null, nativeThreadId,
 		canonicalId: canonicalConversation(id, config), sources, grouped: config.enabled,
 		historySync: conversationHistoryStatus(id, config),
 		imported: source ? { source, label, archived, syncedAt, historyStatus } : null, workspace: room.workspace, lead: room.lead, notes: room.notes,
+		codexChoices: choices,
 		models: leaders.map((leader) => {
 			const cli = WORKER_DEFINITIONS.find((item) => item.id === leader.id)?.cli;
-			return { ...leader, ...workerSelection(leader.id, room.modelSettings), hasSession: Boolean(room.sessions[leader.id]), available: Boolean(cli && fs.existsSync(cli)) };
+			return { ...leader, ...workerSelection(leader.id, roomPreferences(conversation, room), false, choices), hasSession: Boolean(room.sessions[leader.id]), available: Boolean(cli && fs.existsSync(cli)) };
 		}),
 		messages, messageCount: allMessages.length, hasEarlier: allMessages.length > messages.length,
 		turns: [...new Set([...turns.filter((turn) => referencedTurns.has(turn.id)), ...room.turns.slice(-12)])]
@@ -305,7 +318,8 @@ export function chatSnapshot(id, beforeId = Infinity, beforeSource = id, project
 }
 
 export async function chatModelSettings(id) {
-	return modelSettings(openRoom(id).room.modelSettings);
+	const { conversation, room } = openRoom(id);
+	return modelSettings(roomPreferences(visibleHistory(conversation), room));
 }
 
 export function updateChat(id, body) {
@@ -323,10 +337,31 @@ export function updateChat(id, body) {
 		const { worker, model, effort } = modelChange;
 		room.modelSettings ??= {};
 		room.modelSettings[worker] = { model, effort };
+		if (worker === 'codex-worker') delete room.temporaryCodex;
 	}
 	if (notes !== undefined) room.notes = notes;
 	store.bumpRevision('conversations');
 	return chatSnapshot(id);
+}
+
+// Confirm the preview against the live directory before creating a message or starting work.
+export function resolveTurnModel(selected, override, choices) {
+	if (selected.id !== 'codex-worker') {
+		if (override) throw new ChatError(400, '本轮模型与主控不匹配。');
+		return selected;
+	}
+	if (override && (['persistent', 'ultra'].includes(selected.effort) ||
+		!choices || !/^gpt-/.test(override.model) || ['persistent', 'ultra'].includes(override.effort))) {
+		throw new ChatError(409, '当前设置不允许自动换模型，请刷新对话。');
+	}
+	const requested = override ?? selected;
+	if (choices) {
+		const choice = choices.find(c => c.id === requested.model);
+		if (!choice || (requested.effort != null && requested.effort !== 'auto' && !choice.efforts.includes(requested.effort))) {
+			throw new ChatError(409, 'Codex 目录已变化，请在模型设置中重新选择模型或推理档位。');
+		}
+	}
+	return override ? { ...selected, model: override.model, effort: override.effort ?? null } : selected;
 }
 
 export function sendChatMessage(id, body, { worker = null } = {}) {
@@ -339,11 +374,19 @@ export function sendChatMessage(id, body, { worker = null } = {}) {
 	// A detection result applies only to this turn. Preserve room defaults and native sessions.
 	const lead = worker ?? body.turnLead ?? room.lead;
 	if (!leaders.some(l => l.id === lead)) throw new ChatError(400, '本轮主控无效。');
-	const selected = { ...leaders.find((leader) => leader.id === lead), ...workerSelection(lead, room.modelSettings) };
+	const choices = lead === 'codex-worker' ? codexChoices() : null;
+	const preferences = roomPreferences(visibleHistory(conversation), room);
+	const selected = resolveTurnModel({ ...leaders.find((leader) => leader.id === lead),
+		...workerSelection(lead, preferences, false, choices) },
+		body.turnModel, choices);
 	if (Array.isArray(body.images) && body.images.length && lead === 'deepseek-v4-1-flash') {
 		throw new ChatError(400, '当前豆包 CLI 只接收文字。请在本轮切换到 Codex 或 Antigravity 读取图片。');
 	}
 	const images = saveUploads(body.images);
+	if (body.turnModel) {
+		// No saved preference means the desktop default should keep following the live catalog.
+		room.temporaryCodex = { model: selected.model, effort: selected.effort, previous: preferences?.[lead] ?? null };
+	}
 	const turn = {
 		id: uid('turn'), clientId, worker: selected.id, model: selected.model, effort: selected.effort,
 		status: 'queued', delegationId: null, error: null, startedAt: nowIso(), finishedAt: null,

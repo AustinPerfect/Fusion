@@ -14,7 +14,8 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { nowIso, store, WORKER_DEFINITIONS } from './state.mjs';
 import { detectCodexPlugins, getHarnessUsageSnapshot, getSystemResources, getWorkspaceGitDiff, getWorkspaceGitSummary } from './system.mjs';
-import { cancelDelegation, dispatchToWorker, waitForDelegation } from './workers.mjs';
+import { duplicateUltraWorker } from './native-reasoning.mjs';
+import { cancelDelegation, dispatchToWorker, waitForDelegation, normalizeWorkerId } from './workers.mjs';
 import { generateFusionModelCatalog, listAvailablePrimaryModels, watchCodexModelsCache } from './codex-catalog.mjs';
 import { handleCodexProxyRequest } from './codex-proxy.mjs';
 import { createReview, followUpReview, getReview, listReviews, ReviewError } from './reviews.mjs';
@@ -24,12 +25,12 @@ import { nativeConversationWork, cancelChatTurn, chatModelSettings, chatSnapshot
 import { isBackgroundConversation, isImportedChat, listHistory, refreshConversationHistory, startCodexMirror, startHistoryImport, startProviderMirrors } from './history-import.mjs';
 import { ConversationLinkError, canonicalConversation, initializeConversationLinks, linkSettings, linksForView, updateConversationLinks } from './conversation-links.mjs';
 
-import { modelSettings, validateWorkerSelection } from './model-options.mjs';
+import { modelSettings, validateWorkerSelection, workerSelection } from './model-options.mjs';
 import { CanvasError, canvasSnapshot, editCanvas, startCanvasRun, cancelCanvasRun } from './canvas.mjs';
 import { visibleConversationMessage } from './conversation-content.mjs';
 import { AttachmentError, attachmentBodyLimit, serveAttachment } from './attachments.mjs';
 import { conversationId } from './history-identity.mjs';
-import { assignProject, catalogStatus, getProject, ProjectError, startProjectMirror, syncProjects } from './projects.mjs';
+import { assignProject, catalogStatus, getProject, nativeThreadSelection, ProjectError, startProjectMirror, syncProjects } from './projects.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const { version, releaseName } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -115,6 +116,20 @@ function originRun(req) {
 	const run = store.state.delegations.find((entry) => entry.id === id);
 	if (!run) throw new ChatError(409, '发起本次协作的任务已不存在。');
 	return run;
+}
+
+// Validate the entire batch before launching any worker. Cross-model requests
+// remain available even when the native parent is running at Ultra effort.
+function checkNativeDispatch(req, origin, items) {
+	const parent = originRun(req) || nativeThreadSelection(req.headers['x-fusion-codex-thread']);
+	if (parent?.effort !== 'ultra') return;
+	for (const item of items) {
+		const worker = normalizeWorkerId(item.worker || item.agent);
+		if (worker !== 'codex-worker') continue;
+		const model = item.model || workerSelection(worker, store.state.chatRooms[origin.conversationId]?.modelSettings, true).model;
+		if (duplicateUltraWorker(parent, worker, model)) throw new ChatError(409,
+			'Ultra 的同模型子任务请使用 Codex 原生 Agent。Fusion 可继续分配给其他模型。');
+	}
 }
 
 function dispatchOrigin(req) {
@@ -431,7 +446,7 @@ const server = http.createServer(async (req, res) => {
 				release: releaseName,
 				build: 'local',
 				git_hash: 'fusion',
-				capabilities: ['conversation-images', 'scoped-model-activity', 'dynamic-codex-catalog', 'in-chat-delegation', 'account-quotas', 'smart-detection'],
+				capabilities: ['conversation-images', 'scoped-model-activity', 'dynamic-codex-catalog', 'in-chat-delegation', 'account-quotas', 'smart-detection', 'desktop-continuation-sync', 'native-reasoning', 'plan-aware-routing'],
 			});
 		}
 
@@ -758,6 +773,7 @@ const server = http.createServer(async (req, res) => {
 		if (pathname === '/api/fusion/dispatch' && method === 'POST') {
 			const body = await readJsonBody(req);
 			const origin = dispatchOrigin(req);
+			checkNativeDispatch(req, origin, [body]);
 			const delegation = await dispatchToWorker({
 				...origin,
 				worker: body.worker || body.agent,
@@ -782,6 +798,7 @@ const server = http.createServer(async (req, res) => {
 			const body = await readJsonBody(req);
 			const items = Array.isArray(body.tasks) ? body.tasks : [];
 			const origin = dispatchOrigin(req);
+			checkNativeDispatch(req, origin, items);
 			const started = [];
 			for (const item of items) {
 				const d = await dispatchToWorker({

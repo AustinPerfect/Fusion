@@ -22,11 +22,24 @@ const providerJobs = new Map();
 const mirrorFailures = new Map();
 const checkedContinuations = new Map();
 
-export function continuationMessages(id) {
+function continuation(id) {
 	const session = store.state.chatRooms[id]?.sessions?.['codex-worker'];
 	const entry = session && checkedContinuations.get(session);
-	if (!entry || entry.owner !== id || continuationOwner(store.state, session) !== id) return [];
-	return entry.messages;
+	if (entry && entry.owner === id && continuationOwner(store.state, session) === id) return entry;
+}
+
+export function continuationMessages(id) {
+	return continuation(id)?.messages ?? [];
+}
+
+// Show the active thread while retaining the original transcript and identity.
+export function visibleHistory(entry) {
+	const next = continuation(entry.id);
+	if (!next) return entry;
+	const updated_at = [entry.updated_at, next.updatedAt].filter(Boolean).sort().at(-1);
+	return { ...entry, title: next.title || entry.title, updated_at, last_message_at: updated_at,
+		imported: { ...entry.imported, archived: next.archived, syncedAt: next.syncedAt,
+			workspace: next.cwd || entry.imported.workspace, continuationId: next.threadId } };
 }
 const refreshing = new Map();
 const refreshStatus = new Map();
@@ -191,7 +204,7 @@ export function listHistory({ query = '', source = 'all', offset = 0 }) {
 	const normalized = query.trim().slice(0, 200).toLocaleLowerCase();
 	const hidden = backgroundIds();
 	const config = linksForView();
-	const results = store.state.conversations
+	const results = store.state.conversations.map(visibleHistory)
 		.filter((conversation) => {
 			if (!conversation.imported || conversation.trashAt || isBackgroundConversation(conversation, hidden)) return false;
 			if (canonicalConversation(conversation.id, config) !== conversation.id) return false;
@@ -205,7 +218,7 @@ export function listHistory({ query = '', source = 'all', offset = 0 }) {
 			id: entry.id, title: entry.title, updatedAt: entry.updated_at,
 			source: entry.imported.source, label: entry.imported.label, archived: entry.imported.archived, syncedAt: entry.imported.syncedAt,
 			historyStatus: entry.imported.historyStatus,
-			messageCount: store.state.conversationMessages[entry.id]?.length || 0,
+			messageCount: (store.state.conversationMessages[entry.id]?.length || 0) + continuationMessages(entry.id).length,
 		})),
 	};
 }
@@ -235,8 +248,9 @@ function runImport(source, { live = false, target = null, fullScan = false } = {
 		}
 	}
 	const continuations = {};
-	if (!target && ['codex','all'].includes(source)) {
+	if (['codex','all'].includes(source)) {
 		for (const entry of store.state.conversations) {
+			if (target && target !== entry.id) continue;
 			const session = store.state.chatRooms[entry.id]?.sessions?.['codex-worker'];
 			if (session && !entry.trashAt && entry.imported?.nativeThreadId && entry.imported.nativeThreadId !== session) {
 				if (continuationOwner(store.state, session) === entry.id) continuations[session] = checkedContinuations.get(session)?.signature ?? null;
@@ -255,8 +269,12 @@ function runImport(source, { live = false, target = null, fullScan = false } = {
 					const messages = desktopMessages(message.id, message.items, store.state.conversationMessages[owner] ?? []);
 					const receipts = message.items.flatMap(item => item.trace?.originWorkIds ?? []);
 					if (receipts.length) recordWorkOrigins(owner, [{ metadata: { codexTrace: { originWorkIds: receipts } } }]);
-					checkedContinuations.set(message.id, { owner, messages, signature: message.signature });
-					store.bumpRevision('conversations');
+					const old = checkedContinuations.get(message.id);
+					if (old && old.version > message.version) return;
+					checkedContinuations.set(message.id, { owner, messages, signature: message.signature,
+						threadId: message.id, title: message.title, archived: message.archived, cwd: message.cwd,
+						version: message.version, syncedAt: nowIso(), updatedAt: message.updatedAt });
+					store.bumpRevision('conversations', 'projects');
 				} catch (error) { console.warn('[fusion-history] 同步续聊记录失败', error.message); }
 			}
 		} else if (message.type === 'conversation') {
@@ -350,7 +368,10 @@ function refreshImported(entry, force) {
 	refreshStatus.set(id, { status: 'checking', checkedAt: previous?.checkedAt ?? null });
 	const run = runImport(entry.imported.source, { live: true, target: id });
 	const completion = run.done.then((stats) => {
-		const current = stats.status === 'completed' && stats.discovered > 0 && !stats.unavailable && !stats.empty;
+		const session = store.state.chatRooms[id]?.sessions?.['codex-worker'];
+		const needsContinuation = session && continuationOwner(store.state, session) === id;
+		const current = stats.status === 'completed' && stats.discovered > 0 && !stats.unavailable && !stats.empty
+			&& (!needsContinuation || Boolean(continuation(id)));
 		refreshStatus.delete(id);
 		refreshStatus.set(id, { status: current ? 'current' : 'unavailable', checkedAt: nowIso() });
 		if (refreshStatus.size > 512) {

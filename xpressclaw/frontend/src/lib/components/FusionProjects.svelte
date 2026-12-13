@@ -11,7 +11,7 @@
 		sources: { provider: string; label: string; available: boolean; error: boolean; projects: number; knownSessions: number }[] };
 	type Job = { status: string; imported: number; updated: number; sourceErrors: string[] };
 	const endpoint = '/api/fusion/projects';
-	const labels: Record<string, string> = { codex: 'Codex', antigravity: 'Antigravity', 'antigravity-desktop': 'Antigravity', 'antigravity-cli': 'Antigravity CLI', doubao: '豆包 CLI' };
+	const labels: Record<string, string> = { codex: 'Codex', antigravity: 'Antigravity', 'antigravity-desktop': 'Antigravity', 'antigravity-cli': 'Antigravity CLI', doubao: '豆包 CLI', 'claude-code': 'Claude Code' };
 	const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
 	const date = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' });
 	let catalog = $state<Sync>();
@@ -21,11 +21,21 @@
 	let job = $state<Job>();
 	let moving = $state('');
 	let filter = $state('');
+	let provider = $state('');
+	const counts = $derived.by(() => {
+		const counts = new Map<string, number>();
+		for (const session of sessions) {
+			const name = labels[session.source ?? ''] || 'Fusion';
+			counts.set(name, (counts.get(name) || 0) + 1);
+		}
+		return [...counts].sort((a, b) => b[1] - a[1]);
+	});
 	let ready = $state(false);
 	let readToken = 0;
 	const active = $derived($page.url.searchParams.get('project') || catalog?.projects[0]?.id || 'unassigned');
 	const selection = $derived(catalog?.projects.find((project) => project.id === active));
-	const shown = $derived(sessions.filter((session) => session.title.toLowerCase().includes(filter.trim().toLowerCase())));
+	const shown = $derived(sessions.filter((session) =>
+		(selection || !provider || (labels[session.source ?? ''] || 'Fusion') === provider) && session.title.toLowerCase().includes(filter.trim().toLowerCase())));
 
 	async function read<T>(url: string, init?: RequestInit): Promise<T> {
 		const response = await fetch(url, { cache: 'no-store', ...init });
@@ -50,6 +60,7 @@
 	}
 
 	$effect(() => {
+		provider = '';
 		if (ready) void loadSessions(active);
 	});
 
@@ -143,7 +154,7 @@
 						<h2>{selection?.name || '未归类'}</h2>
 						{#if selection}
 							<p>{[...new Set(selection.sources.map((item) => labels[item.provider] ?? item.provider))].join(' · ') || '本机项目'}</p>
-						{:else}<p>可为这些对话选择项目</p>{/if}
+						{:else}<p>未找到唯一项目归属，可按来源筛选并手动归类。</p>{/if}
 					</div>
 				</div>
 				{#if selection}<a class="sync-button neutral" href={'/conversations/new?project=' + encodeURIComponent(selection.id)}><Plus size={15} />新建项目对话</a>{/if}
@@ -154,7 +165,13 @@
 				</div>
 			{/if}
 			<div class="project-list-head">
-				<strong>{sessions.length} 条对话</strong>
+				<strong>{shown.length} 条对话</strong>
+				{#if !selection && counts.length}
+					<select aria-label="按来源筛选" bind:value={provider} class="source-filter">
+						<option value="">全部来源 · {sessions.length}</option>
+						{#each counts as [name, count]}<option value={name}>{name} · {count}</option>{/each}
+					</select>
+				{/if}
 				<input type="search" aria-label="筛选项目对话" placeholder="筛选对话" bind:value={filter} />
 			</div>
 			{#if shown.length}
@@ -180,6 +197,8 @@
 </div>
 
 <style>
+	.project-list-head { flex-wrap: wrap; gap: 8px; }
+	.source-filter { color: inherit; background: var(--fusion-raised, transparent); border: 1px solid hsl(var(--border)); border-radius: 7px; padding: 5px 8px; font-size: 12px; }
 	.project-workspace { height: 100%; overflow: auto; padding: 28px 30px; max-width: 1200px; margin: 0 auto; }
 	.project-top, .project-detail-head, .project-heading, .project-list-head, .source-row, .source-tag, .sync-button { display: flex; align-items: center; gap: 9px; }
 	.project-top, .project-detail-head, .project-list-head { justify-content: space-between; }

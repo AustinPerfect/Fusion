@@ -42,7 +42,8 @@ export function codexQuota(data, now) {
 	const buckets = data?.rateLimitsByLimitId;
 	const main = buckets?.codex ?? Object.values(buckets || {}).find(b => b?.limitId === 'codex') ?? data?.rateLimits;
 	if (!main) return report('codex', now, '未获取 GPT 额度，请检查 Codex 登录状态。');
-	account.plan_label = typeof main.planType === 'string' ? main.planType : null;
+	const plan = main.planType ?? data.rateLimits?.planType;
+	account.plan_label = typeof plan === 'string' ? plan : null;
 	account.spending_blocked = main.spendControlReached === true;
 	account.allowance_blocked = data.ordinaryUsageAllowed === false || account.spending_blocked;
 	const entries = [[main.limitId || 'codex', main], ...Object.entries(buckets || {})
@@ -131,7 +132,6 @@ export function quotaRouting(accounts, now = Date.now()) {
 	if (gemini === 'empty') reasons.push('Gemini 暂无可用额度。');
 	if (prefer) reasons.push('可用' + (prefer === 'antigravity' ? ' Gemini' : ' GPT') + ' 处理适合的任务。');
 	if (gpt === 'unknown' || gemini === 'unknown') reasons.push('未确认的余量不作为换模型的依据。');
-	reasons.push('轻量文字任务优先用 DeepSeek，复杂任务按模型长处分工。');
 	return { gpt, gemini, gpt_allowance: allowance, prefer, may_spend_credits: gpt === 'credits' && !credits.unlimited, advice: reasons.join('') };
 }
 

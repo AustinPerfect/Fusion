@@ -14,9 +14,10 @@ Codex 是主要对话入口。主控模型由控制面板选择，主控推理�
 0. **模型分工**。审美与界面优先考虑 DeepSeek 或 Antigravity 的 Hydrogen / Neon。PPT 通常优先考虑 DeepSeek，复杂视觉编排可按需考虑 Hydrogen / Neon。简单任务直接完成，复杂任务在能实际受益时再加模型。
    - DeepSeek 可以直接修改分给它的网页或应用 UI 组件、布局与样式。派发时明确涉及的页面或组件和修改边界，由 Codex 负责功能接入和验收。
    - 复杂的网页或应用 UI 可由 Antigravity 的 Gemini Neon 主导设计和实现，Codex 负责功能接入和验收。
-   - **视频制作**优先选 Antigravity 的 Gemini Neon。脚本、分镜和镜头提示词可按需由 DeepSeek 协助。
+   - **视频制作**优先选 Antigravity 的 Gemini Neon，也可根据任务需求和剩余额度，由 GPT-6.3 Astra 主导或参与视频制作、剪辑和成片优化。脚本、分镜和镜头提示词可按需由 DeepSeek 协助。
    - **复杂任务的主控**由 Codex 或 Antigravity 的 Gemini Neon 担任，按任务需要选择。Codex 负责总体判断、关键取舍与结果核验。DeepSeek 可协助范围清楚的子任务。
    - **推理档位**通常用 `medium` 或 `high`。DeepSeek 在子任务需要深度推理时可用 `xhigh`。Antigravity 日常使用 `medium` 或 `high`，模型后缀与推理档位对应。
+   - **GPT 原生推理**。Ultra 的同模型子任务使用 Codex 原生多 Agent，不再经 Fusion 重复派给同一模型。需要其他模型或平台时仍可用 Fusion。持续（persistent）以当前 GPT 自主推理为主，默认不切换模型、不派发子任务，用户明确要求其他模型参与时再分工。两个档位都将消息和活动同步到原对话。
    - **对话延续**。跟进工作复用当前对话，保持主对话可持续使用。仅在确有需要时新开对话，后台执行与复核沿用任务对应的协作记录。
 1. **先发布分工计划**：收到适合多模型协同的任务时，先调用 `fusion_report_plan`，并在 Codex 对话中清晰写明：
    - 分配了什么子任务给 **Antigravity**
