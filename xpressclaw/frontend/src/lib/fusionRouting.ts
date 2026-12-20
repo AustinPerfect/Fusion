@@ -26,7 +26,7 @@ export function detectLead(models: Model[], current: string, text: string, hasIm
 	const gpt = routing?.gpt !== 'empty' && codex && supported(codex, choices) ? codex : undefined;
 	const gemini = routing?.gemini === 'empty' ? undefined :
 		models.find(m => m.available && m.id === 'antigravity' && m.model.startsWith('gemini-'));
-	const ds = hasImages ? undefined : models.find(m => m.available && m.id === 'deepseek-v4-1-flash' && /deepseek/i.test(m.model));
+	const ds = hasImages ? undefined : models.find(m => m.available && m.id === 'deepseek-v4-1-flash' && Boolean(m.model));
 	const prompt = text.trim();
 	const tools = toolsOrCode.test(prompt);
 	const canUseGemini = routing?.gemini === 'ok' || routing?.gemini === 'low' ? gemini : undefined;

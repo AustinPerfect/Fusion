@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { canvasEnabled } from '$lib/fusionCanvasVisibility';
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { Activity, ArrowUp, CalendarClock, ChevronDown, Cpu, FolderOpen, Frame, GitBranch, MoreHorizontal, PanelRight, RefreshCw, Square, Trash2, X } from '@lucide/svelte';
@@ -25,10 +25,12 @@
 
 	type Run = {
 		id?: string; worker: string; delegationId: string | null; status: string; title?: string; activity?: string;
+		output?: string;
 		model?: string; effort?: string | null; toolCalls: number; files: string[]; steps: string[];
 		activities?: FusionActivity[]; proxyActivities?: FusionActivity[]; inventory?: string[];
 	};
 	type Turn = { id: string; worker: string; model: string; status: string; delegationId: string | null; error: string | null; run: Run; startedAt?: string; finishedAt?: string };
+	type QueuedTurn = { id: string; prompt: string; worker: string; model: string; effort?: string | null; imageCount: number; queuedAt: string };
 	type ChatReview = { id: string; title: string; status: string; attempts: Run[]; recommendation?: string };
 	type CodexTrace = { activities: FusionActivity[]; count: number; plugins: string[]; workIds: string[]; originWorkIds?: string[] };
 	type ChatImage = { id: string; name: string; mime_type: string; size_bytes: number; url: string };
@@ -44,7 +46,7 @@
 		imported: { label: string; source: string; syncedAt?: string; historyStatus?: 'index-only' | 'partial' } | null;
 		codexChoices?: CodexChoice[] | null;
 		models: { id: string; name: string; model: string; effort?: string | null; available: boolean; hasSession: boolean }[];
-		messages: ConversationMessage[]; messageCount?: number; hasEarlier: boolean; turns: Turn[]; reviews: ChatReview[]; linkedRuns: Run[];
+		messages: ConversationMessage[]; messageCount?: number; hasEarlier: boolean; turns: Turn[]; queuedTurns?: QueuedTurn[]; reviews: ChatReview[]; linkedRuns: Run[];
 	};
 
 	let { conversationId }: { conversationId: string } = $props();
@@ -65,6 +67,8 @@
 	let sending = $state(false);
 	let selectingLead = $state(false);
 	let stopping = $state(false);
+	let retryingTurn = $state('');
+	let cancellingQueued = $state('');
 	let editingNotes = $state(false);
 	let notesDraft = $state('');
 	let savingNotes = $state(false);
@@ -91,6 +95,7 @@
 	let lastRequest = 0;
 	let mounted = false;
 	let removing = $state(false);
+	let streamText = $state<Record<string, string>>({});
 
 	type Choice = { model: string; effort: string | null };
 	let draftModels = $state<Record<string, Choice>>({});
@@ -128,6 +133,17 @@
 	let autoPick = $derived(detecting && chat
 		? detectLead(chat.models, chat.lead, draft, images.length > 0, usageStore.routing, usageStore.policy, chat.codexChoices) : undefined);
 	let activeLead = $derived(autoPick?.id ?? chat?.lead);
+	let lastDetectionEpoch = 0;
+	$effect(() => {
+		const epoch = usageStore.detectionEpoch;
+		if (epoch > lastDetectionEpoch) {
+			lastDetectionEpoch = epoch;
+			if (usageStore.smartDetection && draftLead) {
+				draftLead = '';
+				saveComposerTarget(draftKey + '.lead', '');
+			}
+		}
+	});
 	function resumeDetection() {
 		draftLead = '';
 		saveComposerTarget(draftKey + '.lead', '');
@@ -162,6 +178,55 @@
 			if (!seen.has(key)) seen.set(key, run);
 		}
 		return [...seen.values()];
+	});
+	const activeRunIds = $derived(liveRuns.map((run) => run.delegationId).filter((id): id is string => Boolean(id)));
+	const hasActiveStream = $derived(activeRunIds.length > 0);
+
+	$effect(() => {
+		const activeSet = new Set(activeRunIds);
+		const runs = liveRuns;
+		untrack(() => {
+			let changed = false;
+			const next: Record<string, string> = {};
+			for (const [id, text] of Object.entries(streamText)) {
+				if (activeSet.has(id)) next[id] = text;
+				else changed = true;
+			}
+			for (const run of runs) {
+				if (!run.delegationId || !run.output) continue;
+				if ((next[run.delegationId]?.length ?? 0) < run.output.length) {
+					next[run.delegationId] = run.output;
+					changed = true;
+				}
+			}
+			if (changed) streamText = next;
+		});
+	});
+
+	$effect(() => {
+		if (!hasActiveStream || typeof EventSource === 'undefined') return;
+		const source = new EventSource('/api/fusion/stream');
+		source.addEventListener('delegation_delta', (ev) => {
+			try {
+				const data = JSON.parse((ev as MessageEvent).data) as { id?: string; delta?: string; text?: string };
+				if (!data.id || !activeRunIds.includes(data.id)) return;
+				const pinned = !scrollBox || scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight < 90;
+				const current = streamText[data.id] ?? '';
+				const updated = typeof data.text === 'string'
+					? data.text
+					: typeof data.delta === 'string'
+						? current + data.delta
+						: current;
+				if (updated === current) return;
+				streamText = { ...streamText, [data.id]: updated };
+				if (pinned) {
+					void tick().then(() => {
+						if (scrollBox) scrollBox.scrollTop = scrollBox.scrollHeight;
+					});
+				}
+			} catch {}
+		});
+		return () => source.close();
 	});
 
 	function messageKey(message: ConversationMessage) {
@@ -294,7 +359,7 @@
 		const content = draft.trim();
 		const selectedImages = images;
 		if (!chat || chat.trashAt || sending || readingImages || selectingLead
-			|| (!content && !selectedImages.length) || imageUnsupported || staleChoice || currentTurn || !matchingLead?.available) return;
+			|| (!content && !selectedImages.length) || imageUnsupported || staleChoice || (isNew && currentTurn) || !matchingLead?.available) return;
 		sending = true;
 		error = '';
 		if (pending?.content !== content || pending.operation !== operation || pending.images !== selectedImages) {
@@ -357,6 +422,28 @@
 			await load();
 		} catch (caught) { error = (caught as Error).message; }
 		finally { stopping = false; }
+	}
+
+	async function retryTurn(turnId: string) {
+		if (retryingTurn) return;
+		retryingTurn = turnId;
+		error = '';
+		try {
+			await request(`/turns/${encodeURIComponent(turnId)}/retry`, 'POST', {});
+			await load(true);
+		} catch (caught) { error = (caught as Error).message; }
+		finally { retryingTurn = ''; }
+	}
+
+	async function removeQueued(queueId: string) {
+		if (cancellingQueued) return;
+		cancellingQueued = queueId;
+		error = '';
+		try {
+			await request(`/queue/${encodeURIComponent(queueId)}`, 'DELETE');
+			await load();
+		} catch (caught) { error = (caught as Error).message; }
+		finally { cancellingQueued = ''; }
 	}
 
 	async function saveNotes() {
@@ -587,6 +674,12 @@
 											{@html renderContent(message.content, { openLinksInNewWindow: true, omitImages: message.metadata?.imported === true })}
 										</div>
 									{/if}
+									{#if message.message_type === 'error' && typeof message.metadata?.turnId === 'string' && !archivedLog && !chat.trashAt}
+										<button type="button" class="fusion-message-meta text-primary hover:underline" disabled={retryingTurn === message.metadata.turnId}
+											onclick={() => void retryTurn(String(message.metadata?.turnId))}>
+											{retryingTurn === message.metadata.turnId ? '正在重试…' : '重试本轮'}
+										</button>
+									{/if}
 									<ImageAttachmentPreviews fusion message attachments={attachments.map((image, index) => ({
 										id: image.id + ':' + index, name: image.name, mimeType: image.mime_type, size: image.size_bytes, src: image.url,
 									}))} />
@@ -615,15 +708,30 @@
 								</div>
 							{/each}
 							{#each liveRuns as run (run.delegationId ?? run.id ?? run.worker)}
+								{@const liveText = (run.delegationId ? streamText[run.delegationId] : '') || run.output || ''}
 								<div class="fusion-live-work">
 									<p class="fusion-turn-state" role="status"><i></i>{run.model ? readableModel(run.model) : chat.models.find((model) => model.id === run.worker)?.name} · {run.title || '正在处理'}</p>
 									{#if run.activities?.length || run.proxyActivities?.length}
 										<FusionActivityGroup model={readableModel(run.model || run.worker)} activities={run.activities} proxy={run.proxyActivities} files={run.files} live />
 									{/if}
+									{#if liveText.trim()}
+										<article class="fusion-message" aria-live="polite">
+											<div class="prose-chat fusion-message-body">
+												{@html renderContent(liveText, { openLinksInNewWindow: true })}
+											</div>
+										</article>
+									{/if}
 								</div>
 							{/each}
 							{#if !liveRuns.length && chat.turns.at(-1)?.error && messages.at(-1)?.message_type !== 'error'}
-								<p class="break-words text-sm text-destructive" role="status">{chat.turns.at(-1)?.error}</p>
+								{@const failedTurn = chat.turns.at(-1)!}
+								<div class="flex items-center gap-3 text-sm text-destructive" role="status">
+									<p class="break-words">{failedTurn.error}</p>
+									{#if !archivedLog && !chat.trashAt}
+										<button type="button" class="shrink-0 text-xs text-primary underline" disabled={retryingTurn === failedTurn.id}
+											onclick={() => void retryTurn(failedTurn.id)}>{retryingTurn === failedTurn.id ? '正在重试…' : '重试本轮'}</button>
+									{/if}
+								</div>
 							{/if}
 						</div>
 					{:else}
@@ -644,6 +752,20 @@
 				{#if !chat.trashAt && !archivedLog}
 				<form class="fusion-composer-area" onsubmit={(event) => { event.preventDefault(); void send(); }}>
 					<div class="fusion-chat-inner">
+						{#if chat.queuedTurns?.length}
+							<div class="mb-2 space-y-1 rounded-xl border border-border/70 bg-muted/40 px-3 py-2 text-xs" aria-label="待发送队列">
+								{#each chat.queuedTurns as item, idx (item.id)}
+									<div class="flex items-center justify-between gap-2">
+										<span class="min-w-0 truncate text-muted-foreground">
+											<strong class="font-medium text-foreground">待发 {idx + 1} · {readableModel(item.model)}</strong>
+											{' · '}{item.prompt || `图片消息 (${item.imageCount})`}
+										</span>
+										<button type="button" class="shrink-0 text-muted-foreground hover:text-foreground" aria-label="取消这条待发消息"
+											disabled={cancellingQueued === item.id} onclick={() => void removeQueued(item.id)}><X size={13} /></button>
+									</div>
+								{/each}
+							</div>
+						{/if}
 						<div class="fusion-composer" bind:this={composer}>
 							<ImageAttachmentPreviews fusion attachments={images.map((image) => ({
 								name: image.name, mimeType: image.mime_type, src: imageDataUrl(image),
@@ -681,6 +803,10 @@
 								{#if currentTurn}
 									<button type="button" class="fusion-send fusion-send-stop" aria-label="停止本轮" title="停止本轮"
 										disabled={stopping} onclick={() => void stop(currentTurn!.id)}><Square size={13} fill="currentColor" /></button>
+									{#if draft.trim() || images.length}
+										<button type="submit" class="fusion-send" aria-label={sending ? '正在加入队列' : '加入待发队列'} title="加入待发队列"
+											disabled={sending || readingImages || selectingLead || imageUnsupported || staleChoice || !matchingLead?.available}><ArrowUp size={19} strokeWidth={2.2} /></button>
+									{/if}
 								{:else}
 									<button type="submit" class="fusion-send" aria-label={sending ? '正在发送' : '发送'} title="发送"
 										disabled={sending || readingImages || selectingLead || (!draft.trim() && !images.length) || imageUnsupported || staleChoice || !matchingLead?.available}><ArrowUp size={19} strokeWidth={2.2} /></button>

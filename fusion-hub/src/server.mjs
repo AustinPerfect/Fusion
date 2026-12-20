@@ -1,4 +1,4 @@
-import { quotaAdvice } from './usage.mjs';
+import { invalidateUsage, quotaAdvice, sanitizeRoutingPreferences, setUsagePolicyReader } from './usage.mjs';
 import { nativeRoom } from './conversation-work.mjs';
 import { currentNativeOrigin } from './live-codex.mjs';
 import http from 'node:http';
@@ -20,7 +20,7 @@ import { generateFusionModelCatalog, listAvailablePrimaryModels, watchCodexModel
 import { handleCodexProxyRequest } from './codex-proxy.mjs';
 import { createReview, followUpReview, getReview, listReviews, ReviewError } from './reviews.mjs';
 import { listPrompts } from './prompt-library.mjs';
-import { nativeConversationWork, cancelChatTurn, chatModelSettings, chatSnapshot, createChat, listChats, sendChatMessage, setChatTrash, startChatReview, updateChat, ChatError } from './chats.mjs';
+import { nativeConversationWork, cancelChatTurn, cancelQueuedTurn, retryChatTurn, chatModelSettings, chatSnapshot, createChat, listChats, sendChatMessage, setChatTrash, startChatReview, updateChat, ChatError } from './chats.mjs';
 
 import { isBackgroundConversation, isImportedChat, listHistory, refreshConversationHistory, startCodexMirror, startHistoryImport, startProviderMirrors } from './history-import.mjs';
 import { ConversationLinkError, canonicalConversation, initializeConversationLinks, linkSettings, linksForView, updateConversationLinks } from './conversation-links.mjs';
@@ -388,7 +388,7 @@ const server = http.createServer(async (req, res) => {
 		const chatId = decodeURIComponent(pathname).match(/^\/api\/(?:fusion\/chats|conversations)\/([^/]+)(?:\/|$)/)?.[1];
 		if (pathname === '/api/usage' || pathname.startsWith('/api/fusion/codex/') || pathname.startsWith('/api/fusion/plugins/') || pathname.startsWith('/api/fusion/xpressclaw/')
 			|| pathname.startsWith('/api/fusion/attachments/') || ['/api/fusion/dispatch', '/api/fusion/dispatch-parallel', '/api/fusion/plan', '/api/fusion/sync', '/api/fusion/reviews'].includes(pathname)
-			|| pathname === '/api/schedules' || pathname.startsWith('/api/schedules/') || ['/api/fusion/history', '/api/fusion/model-settings', '/api/fusion/chats', '/api/fusion/conversation-links', '/api/fusion/projects'].includes(pathname) || pathname.startsWith('/api/fusion/chats/') || pathname.startsWith('/api/fusion/projects/')
+			|| pathname === '/api/schedules' || pathname.startsWith('/api/schedules/') || ['/api/fusion/history', '/api/fusion/model-settings', '/api/fusion/routing-preferences', '/api/fusion/chats', '/api/fusion/conversation-links', '/api/fusion/projects'].includes(pathname) || pathname.startsWith('/api/fusion/chats/') || pathname.startsWith('/api/fusion/projects/')
 			|| (chatId && (isImportedChat(chatId) || chatId.startsWith('chat-')))) {
 			const allowedHost = [`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`].includes(req.headers.host);
 			const sameOrigin = !req.headers.origin || req.headers.origin === `http://${req.headers.host}`;
@@ -606,6 +606,20 @@ const server = http.createServer(async (req, res) => {
 			return sendJson(res, 405, { error: '历史对话接口不支持此请求方法。' });
 		}
 
+		if (pathname === '/api/fusion/routing-preferences') {
+			if (method === 'GET') {
+				return sendJson(res, 200, sanitizeRoutingPreferences(store.state.routingPreferences));
+			}
+			if (method === 'PATCH') {
+				const body = await readJsonBody(req);
+				store.state.routingPreferences = sanitizeRoutingPreferences(body, store.state.routingPreferences);
+				invalidateUsage();
+				store.bumpRevision('agents');
+				return sendJson(res, 200, store.state.routingPreferences);
+			}
+			return sendJson(res, 405, { error: '模型调度偏好接口不支持此请求方法。' });
+		}
+
 		if (pathname === '/api/fusion/model-settings') {
 			if (method === 'GET') return sendJson(res, 200, await modelSettings(null, true));
 			if (method === 'PATCH') {
@@ -680,10 +694,10 @@ const server = http.createServer(async (req, res) => {
 			return sendJson(res, 405, { error: '画布接口不支持此请求。' });
 		}
 
-		const chatMatch = pathname.match(/^\/api\/fusion\/chats\/([^/]+)(?:\/(turns|reviews)(?:\/([^/]+)\/cancel)?)?$/);
+		const chatMatch = pathname.match(/^\/api\/fusion\/chats\/([^/]+)(?:\/(turns|reviews|queue)(?:\/([^/]+)(?:\/(cancel|retry))?)?)?$/);
 		if (chatMatch) {
 			const id = decodeURIComponent(chatMatch[1]);
-			const [, , operation, turnId] = chatMatch;
+			const [, , operation, itemId, action] = chatMatch;
 			if (id === 'conv-codex-main' && method !== 'GET') return sendJson(res, 410, { error: '旧任务记录只供查阅，请新建对话。' });
 			if (!operation && method === 'GET') {
 				const before = Number(url.searchParams.get('before'));
@@ -710,8 +724,10 @@ const server = http.createServer(async (req, res) => {
 				return sendJson(res, 200, updateChat(id, body));
 			}
 			if (!operation && method === 'DELETE') return sendJson(res, 200, setChatTrash(id, true));
-			if (method === 'POST' && operation === 'turns' && turnId) return sendJson(res, 200, cancelChatTurn(id, decodeURIComponent(turnId)));
-			if (method === 'POST' && operation && !turnId) {
+			if (method === 'DELETE' && operation === 'queue' && itemId && !action) return sendJson(res, 200, cancelQueuedTurn(id, decodeURIComponent(itemId)));
+			if (method === 'POST' && operation === 'turns' && itemId && action === 'cancel') return sendJson(res, 200, cancelChatTurn(id, decodeURIComponent(itemId)));
+			if (method === 'POST' && operation === 'turns' && itemId && action === 'retry') return sendJson(res, 202, retryChatTurn(id, decodeURIComponent(itemId)));
+			if (method === 'POST' && (operation === 'turns' || operation === 'reviews') && !itemId) {
 				const body = await readJsonBody(req, operation === 'turns' ? attachmentBodyLimit : undefined);
 				await refreshConversationHistory(id);
 				const run = operation === 'turns' ? sendChatMessage : startChatReview;
@@ -888,28 +904,39 @@ const server = http.createServer(async (req, res) => {
 					key: body.contextKey,
 					title: body.title || body.contextKey,
 					value: body.detail || (body.files || []).join(', '),
-					author: body.actor || 'codex-orchestrator',
+					author: origin.assignedBy || body.actor || 'codex-orchestrator',
+					conversationId: origin.conversationId || null,
 				});
 			}
 			return sendJson(res, 200, entry);
 		}
 
 		if (pathname === '/api/fusion/context' && method === 'GET') {
-			return sendJson(res, 200, { items: store.state.sharedContext });
+			const parentId = req.headers['x-fusion-origin-run'];
+			const parentConv = parentId ? store.state.delegations.find((entry) => entry.id === parentId)?.conversationId : null;
+			const thread = req.headers['x-fusion-codex-thread'];
+			const threadConv = typeof thread === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(thread)
+				? (nativeRoom(store.state, thread)?.id ?? conversationId('codex', thread)) : null;
+			const scopeId = url.searchParams.get('conversationId') || parentConv || threadConv || null;
+			return sendJson(res, 200, { items: store.listSharedContext(scopeId) });
 		}
 		if (pathname === '/api/fusion/context' && method === 'POST') {
 			const body = await readJsonBody(req);
+			const origin = dispatchOrigin(req);
 			const entry = store.upsertSharedContext({
 				key: body.key,
 				title: body.title,
 				value: body.value,
-				author: body.author || 'user',
+				author: origin.assignedBy || body.author || 'user',
+				conversationId: origin.conversationId || body.conversationId || null,
 			});
 			return sendJson(res, 200, entry);
 		}
 		const ctxDeleteMatch = pathname.match(/^\/api\/fusion\/context\/([^/]+)$/);
 		if (ctxDeleteMatch && method === 'DELETE') {
-			const ok = store.deleteSharedContext(decodeURIComponent(ctxDeleteMatch[1]));
+			const origin = dispatchOrigin(req);
+			const scopeId = origin.conversationId ?? (url.searchParams.get('conversationId') || undefined);
+			const ok = store.deleteSharedContext(decodeURIComponent(ctxDeleteMatch[1]), scopeId);
 			return sendJson(res, ok ? 200 : 404, { deleted: ok });
 		}
 
@@ -1187,6 +1214,15 @@ server.on('upgrade', (_req, socket) => {
 	socket.on('error', () => {});
 	socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
 });
+
+setUsagePolicyReader(() => store.state.routingPreferences);
+
+function flushStateOnExit(signal) {
+	try { store.saveNow(); } catch {}
+	process.exit(signal === 'SIGINT' ? 130 : 143);
+}
+process.once('SIGINT', () => flushStateOnExit('SIGINT'));
+process.once('SIGTERM', () => flushStateOnExit('SIGTERM'));
 
 server.listen(PORT, HOST, () => {
 	try { initializeConversationLinks(); }

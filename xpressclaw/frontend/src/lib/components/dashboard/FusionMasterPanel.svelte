@@ -262,10 +262,12 @@
 		source.addEventListener('delegation_delta', (ev) => {
 			if (!fusion) return;
 			try {
-				const { id, delta } = JSON.parse((ev as MessageEvent).data) as { id: string; delta: string };
+				const { id, delta, text } = JSON.parse((ev as MessageEvent).data) as { id: string; delta?: string; text?: string };
 				fusion = {
 					...fusion,
-					delegations: fusion.delegations.map((d) => (d.id === id ? { ...d, output: d.output + delta } : d)),
+					delegations: fusion.delegations.map((d) => (d.id === id
+						? { ...d, output: typeof text === 'string' ? text : typeof delta === 'string' ? d.output + delta : d.output }
+						: d)),
 				};
 			} catch {}
 		});
@@ -496,7 +498,7 @@
 				configured={[...new Set([...enabledPlugins.map((plugin) => plugin.name), ...(fusion?.orchestrator.mcpServers ?? [])])]} />
 		</div>
 
-
+		
 	</div>
 
 	<!-- Three Worker Model Cards -->

@@ -1,5 +1,6 @@
-import { fusionToolConfig } from './conversation-work.mjs';
-import { invalidateUsage } from './usage.mjs';
+import { fusionToolConfig, leadInstructions } from './conversation-work.mjs';
+import { invalidateUsage, quotaAdvice } from './usage.mjs';
+import { nativeReasoning } from './native-reasoning.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -64,6 +65,49 @@ function validDecision({ method, params }, result) {
 	}
 }
 
+export function workbenchTurnPolicy(model, effort, advice = '') {
+	if (nativeReasoning(model, effort)) return null;
+	return advice ? leadInstructions + '\n本轮额度建议：' + advice : leadInstructions;
+}
+
+export async function syncWorkbenchTurnPolicy({ threads, request, threadId, model, effort, readAdvice = () => quotaAdvice(1100) }) {
+	if (!threadId) return null;
+	const prev = threads.get(threadId);
+	const effectiveModel = model ?? prev?.model ?? null;
+	const effectiveEffort = effort ?? prev?.effort ?? null;
+	const isNative = nativeReasoning(effectiveModel, effectiveEffort);
+	const advice = isNative ? '' : await readAdvice();
+	const wantPolicy = workbenchTurnPolicy(effectiveModel, effectiveEffort, advice);
+	const currentPolicy = prev?.appliedPolicy ?? null;
+	if (wantPolicy === currentPolicy) {
+		if (prev) threads.set(threadId, { ...prev, model: effectiveModel, effort: effectiveEffort });
+		return currentPolicy;
+	}
+	if (wantPolicy === null && currentPolicy === null) return null;
+	let modelProvider = prev?.modelProvider ?? null;
+	let resolvedModel = effectiveModel;
+	if (!modelProvider) {
+		try {
+			const read = await request('thread/read', { threadId, includeTurns: false }, 10_000);
+			modelProvider = read?.thread?.modelProvider ?? null;
+			resolvedModel = resolvedModel ?? read?.thread?.model ?? null;
+		} catch {}
+	}
+	try {
+		await request('thread/resume', {
+			threadId,
+			...(modelProvider ? { modelProvider } : {}),
+			...(resolvedModel ? { model: resolvedModel } : {}),
+			developerInstructions: wantPolicy ?? '',
+			excludeTurns: true,
+		}, 15_000);
+		threads.set(threadId, { model: resolvedModel, effort: effectiveEffort, modelProvider, appliedPolicy: wantPolicy });
+		return wantPolicy;
+	} catch {
+		return currentPolicy;
+	}
+}
+
 class CodexConnection {
 	status = 'idle';
 	error = null;
@@ -74,6 +118,7 @@ class CodexConnection {
 	listeners = new Set();
 	requests = new Map();
 	pending = new Map();
+	threads = new Map();
 	nextId = 0;
 	child = null;
 	starting = null;
@@ -136,6 +181,7 @@ class CodexConnection {
 		}
 		this.requests.clear();
 		this.pending.clear();
+		this.threads.clear();
 		clearNativeCodexActivities();
 		invalidateUsage();
 		child.kill();
@@ -240,8 +286,8 @@ class CodexConnection {
 			throw fault(-32602, '请通过 ChatGPT 登录页面或设备码登录。');
 		}
 		const child = await this.ready();
-		// Effort can change at turn/start. Do not pin an orchestration prompt on
-		// the native workbench thread before the user chooses the turn's model.
+		// Effort can change at turn/start. Sync orchestration instructions per turn
+		// so non-native turns receive Fusion guidance while Ultra/persistent stay native.
 		if (method === 'thread/list') params = { modelProviders: [], ...params };
 		if (method === 'thread/resume' || method === 'thread/fork') {
 			if (!params.threadId) throw fault(-32602, '请选择要继续的原生对话。');
@@ -254,9 +300,30 @@ class CodexConnection {
 			if (params.path != null || params.history != null) throw fault(-32602, '请使用原生对话 ID 续接历史。');
 			params = { ...params, ...(thread.model && params.model == null ? { model: thread.model } : {}), modelProvider: thread.modelProvider, excludeTurns: true };
 		}
+		if (method === 'turn/start' && params.threadId) {
+			await syncWorkbenchTurnPolicy({
+				threads: this.threads,
+				request: (m, p, timeout) => this.request(child, m, p, timeout),
+				threadId: params.threadId,
+				model: params.model,
+				effort: params.effort,
+			});
+		}
 		const result = await this.request(child, method, params);
 		if (method === 'thread/resume' && (result?.thread?.id !== params.threadId || result.modelProvider !== params.modelProvider)) {
 			throw fault(-32004, 'Codex 返回的对话或提供商与原记录不一致，请重新打开对话。', 409);
+		}
+		if (['thread/start', 'thread/resume', 'thread/fork'].includes(method)) {
+			const tid = result?.thread?.id || params.threadId;
+			if (tid) {
+				const prev = this.threads.get(tid);
+				this.threads.set(tid, {
+					model: result?.model ?? result?.thread?.model ?? params.model ?? prev?.model ?? null,
+					effort: result?.reasoningEffort ?? prev?.effort ?? null,
+					modelProvider: result?.modelProvider ?? result?.thread?.modelProvider ?? params.modelProvider ?? prev?.modelProvider ?? null,
+					appliedPolicy: Object.hasOwn(params, 'developerInstructions') ? (params.developerInstructions || null) : (prev?.appliedPolicy ?? null),
+				});
+			}
 		}
 		return result;
 	}

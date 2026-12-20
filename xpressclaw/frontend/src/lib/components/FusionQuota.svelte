@@ -4,8 +4,9 @@
 	import { planNames, modes, descriptions, lightOptions, creditOptions, type Preferences } from '$lib/fusionPolicy';
 	import { usageStore as usage } from '$lib/stores/usage.svelte';
 
-	let { sidebar = false, lead, targets = [], disabled = false, switchTo, detecting, resumeDetection }: {
+	let { sidebar = false, showSwitch = true, lead, targets = [], disabled = false, switchTo, detecting, resumeDetection }: {
 		sidebar?: boolean;
+		showSwitch?: boolean;
 		detecting?: boolean;
 		resumeDetection?: () => void;
 		lead?: string;
@@ -60,7 +61,7 @@
 		<button type="button" class="quota-link" aria-haspopup="dialog" aria-label="查看额度与积分" title="额度与积分" onclick={open}>
 			<Gauge size={14} />额度与积分
 		</button>
-		{@render detectionSwitch('智能检测')}
+		{#if showSwitch}{@render detectionSwitch('智能检测')}{/if}
 	</div>
 {/if}
 

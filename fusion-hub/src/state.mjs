@@ -130,6 +130,14 @@ function createInitialState() {
 		delegations: [], // Each delegation represents a task assigned to a worker
 		reviews: [],
 		autoReviewEnabled: true,
+		routingPreferences: {
+			smartDetection: false,
+			plan: 'auto',
+			mode: 'auto',
+			light: 'current',
+			credits: 'follow',
+			configured: false,
+		},
 		sharedContext: [
 			{
 				key: 'workspace_goal',
@@ -197,6 +205,9 @@ class FusionStore {
 		this.fusionStreams = new Set();
 		this.revisionStreams = new Set();
 		this._saveTimer = null;
+		this._saving = false;
+		this._savePending = false;
+		this._savePromise = null;
 	}
 
 	_load() {
@@ -211,6 +222,7 @@ class FusionStore {
 					workerState: { ...base.workerState, ...(raw.workerState || {}) },
 					revisions: { ...base.revisions, ...(raw.revisions || {}) },
 					tokenUsage: { ...base.tokenUsage, ...(raw.tokenUsage || {}) },
+					routingPreferences: { ...base.routingPreferences, ...(raw.routingPreferences || {}) },
 				};
 				// Recover any stale running states from previous crash
 				for (const w of Object.values(merged.workerState)) {
@@ -243,6 +255,7 @@ class FusionStore {
 					}
 				}
 				for (const room of Object.values(merged.chatRooms)) {
+					if (Array.isArray(room.queuedTurns) && room.queuedTurns.length) room.queuedTurns = [];
 					for (const turn of room.turns) {
 						if (!['queued', 'running'].includes(turn.status)) continue;
 						const delegation = merged.delegations.find((item) => item.conversationTurnId === turn.id && !item.parentDelegationId);
@@ -283,22 +296,59 @@ class FusionStore {
 	}
 
 	saveNow() {
+		if (this._saveTimer) {
+			clearTimeout(this._saveTimer);
+			this._saveTimer = null;
+		}
+		this._savePending = false;
 		fs.mkdirSync(DATA_DIR, { recursive: true });
 		const pendingFile = `${STATE_FILE}.pending`;
-		fs.writeFileSync(pendingFile, JSON.stringify(this.state, null, 2), { encoding: 'utf8', mode: 0o600 });
+		fs.writeFileSync(pendingFile, JSON.stringify(this.state), { encoding: 'utf8', mode: 0o600 });
 		fs.renameSync(pendingFile, STATE_FILE);
 	}
 
+	async flushSave() {
+		if (this._saveTimer) {
+			clearTimeout(this._saveTimer);
+			this._saveTimer = null;
+		}
+		if (this._saving) {
+			this._savePending = true;
+			return this._savePromise;
+		}
+		this._saving = true;
+		const run = (async () => {
+			try {
+				await fs.promises.mkdir(DATA_DIR, { recursive: true });
+				do {
+					this._savePending = false;
+					const pendingFile = `${STATE_FILE}.pending`;
+					const serialized = JSON.stringify(this.state);
+					await fs.promises.writeFile(pendingFile, serialized, { encoding: 'utf8', mode: 0o600 });
+					await fs.promises.rename(pendingFile, STATE_FILE);
+				} while (this._savePending);
+			} catch (err) {
+				console.error('[fusion-store] Failed to persist state:', err.message);
+			} finally {
+				this._saving = false;
+				this._savePromise = null;
+			}
+		})();
+		this._savePromise = run;
+		return run;
+	}
+
 	scheduleSave() {
+		if (this._saving) {
+			this._savePending = true;
+			return;
+		}
 		if (this._saveTimer) return;
 		this._saveTimer = setTimeout(() => {
 			this._saveTimer = null;
-			try {
-				this.saveNow();
-			} catch (err) {
-				console.error('[fusion-store] Failed to persist state:', err.message);
-			}
-		}, 250);
+			void this.flushSave();
+		}, 800);
+		this._saveTimer.unref?.();
 	}
 
 	bumpRevision(...domains) {
@@ -410,16 +460,18 @@ class FusionStore {
 		this.scheduleSave();
 	}
 
-	upsertSharedContext({ key, title, value, author = 'codex-orchestrator' }) {
+	upsertSharedContext({ key, title, value, author = 'codex-orchestrator', conversationId = null }) {
 		const ts = nowIso();
 		const cleanKey = String(key || uid('ctx')).trim();
-		const idx = this.state.sharedContext.findIndex((item) => item.key === cleanKey);
+		const scopeId = typeof conversationId === 'string' && conversationId.trim() ? conversationId.trim() : null;
+		const idx = this.state.sharedContext.findIndex((item) => item.key === cleanKey && (item.conversationId || null) === scopeId);
 		const entry = {
 			key: cleanKey,
 			title: title || cleanKey,
 			value: String(value ?? ''),
 			author,
 			updatedAt: ts,
+			...(scopeId ? { conversationId: scopeId } : {}),
 		};
 		if (idx >= 0) {
 			this.state.sharedContext[idx] = entry;
@@ -434,15 +486,29 @@ class FusionStore {
 		return entry;
 	}
 
-	deleteSharedContext(key) {
+	deleteSharedContext(key, conversationId = undefined) {
 		const before = this.state.sharedContext.length;
-		this.state.sharedContext = this.state.sharedContext.filter((item) => item.key !== key);
+		const scoped = conversationId !== undefined;
+		const scopeId = typeof conversationId === 'string' && conversationId.trim() ? conversationId.trim() : null;
+		this.state.sharedContext = this.state.sharedContext.filter((item) => !(item.key === key && (!scoped || (item.conversationId || null) === scopeId)));
 		if (this.state.sharedContext.length !== before) {
-			this.broadcastFusionEvent('context_deleted', { key });
+			this.broadcastFusionEvent('context_deleted', { key, ...(scopeId ? { conversationId: scopeId } : {}) });
 			this.scheduleSave();
 			return true;
 		}
 		return false;
+	}
+
+	listSharedContext(conversationId = null) {
+		if (!conversationId) return this.state.sharedContext;
+		const scoped = [];
+		const global = [];
+		for (const item of this.state.sharedContext) {
+			if (item.key.startsWith('result_')) continue;
+			if (item.conversationId === conversationId) scoped.push(item);
+			else if (!item.conversationId) global.push(item);
+		}
+		return [...scoped, ...global];
 	}
 
 	addSyncEvent({ kind, actor = 'codex-orchestrator', title, detail = '', files = [], plugin = null, status = 'completed',
@@ -493,8 +559,10 @@ class FusionStore {
 	}
 
 	buildSharedContextPromptBlock(conversationId) {
-		const items = this.state.sharedContext.filter((item) => !conversationId || !item.key.startsWith('result_'));
-		if (!items.length) return '';
+		const items = this.listSharedContext(conversationId);
+		const notes = conversationId ? (this.state.chatRooms[conversationId]?.notes || '').trim() : '';
+		const recentSync = this.state.syncLog.filter((e) => !conversationId || e.conversationId === conversationId).slice(0, 8);
+		if (!items.length && !notes && !recentSync.length) return '';
 		const lines = [
 			'=== Fusion 共享上下文 ===',
 			`工作目录: ${this.state.chatRooms[conversationId]?.workspace || this.state.workspace}`,
@@ -502,10 +570,12 @@ class FusionStore {
 		if (!conversationId && this.state.orchestrator.currentPlan) {
 			lines.push(`当前总控计划: ${this.state.orchestrator.currentPlan}`);
 		}
+		if (notes) {
+			lines.push(`本对话共享笔记:\n${notes}`);
+		}
 		for (const item of items.slice(0, 18)) {
 			lines.push(`- [${item.key}] ${item.title} (来源: ${item.author}): ${item.value}`);
 		}
-		const recentSync = this.state.syncLog.filter((e) => !conversationId || e.conversationId === conversationId).slice(0, 8);
 		if (recentSync.length > 0) {
 			lines.push('最近同步的文件修改与插件动态:');
 			for (const s of recentSync) {

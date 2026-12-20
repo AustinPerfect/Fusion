@@ -9,7 +9,9 @@
 	import { nativeTimeline, type ModelReport } from '$lib/native-timeline';
 	import FusionActivityGroup, { readableModel } from './FusionActivityGroup.svelte';
 	import FusionImagePicker from './FusionImagePicker.svelte';
+	import FusionQuota from './FusionQuota.svelte';
 	import ImageAttachmentPreviews from './ImageAttachmentPreviews.svelte';
+	import { usageStore } from '$lib/stores/usage.svelte';
 	import {
 		nativeBase, nativeRequest, rpc, describeItem, historyEntries, publicText,
 		type BridgeState, type NativeEvent, type NativeModel, type Pending, type Thread,
@@ -670,7 +672,11 @@
 				</div>
 			</div>
 		</div>
-		<div class="footnote"><span><FolderOpen size={12}/>{cwd ? folder(cwd) : '默认工作目录'}</span>{#if activeTurnId}<span>本轮进行中</span>{:else if draft.trim()}<span>草稿已保留</span>{/if}</div>
+		<div class="footnote">
+			<span><FolderOpen size={12}/>{cwd ? folder(cwd) : '默认工作目录'}</span>
+			<FusionQuota lead="codex-worker" showSwitch={false} />
+			{#if usageStore.routing?.may_spend_credits}<span>可能消耗积分</span>{:else if activeTurnId}<span>本轮进行中</span>{:else if draft.trim()}<span>草稿已保留</span>{/if}
+		</div>
 	</div>
 </section>
 

@@ -107,8 +107,39 @@ function pressure(account, now) {
 	return current.length && current.length === account.windows.filter(w => w.summary).length ? 'ok' : 'unknown';
 }
 
+const PLAN_VALUES = new Set(['auto', 'free', 'go', 'plus', 'pro100', 'pro200', 'pro500']);
+const MODE_VALUES = new Set(['auto', 'economy', 'save', 'balanced', 'performance', 'native', 'custom']);
+const LIGHT_VALUES = new Set(['current', 'codex', 'deepseek', 'gemini']);
+const CREDIT_VALUES = new Set(['follow', 'prefer', 'allow']);
+
+export const DEFAULT_ROUTING_PREFERENCES = {
+	smartDetection: false,
+	plan: 'auto',
+	mode: 'auto',
+	light: 'current',
+	credits: 'follow',
+	configured: false,
+};
+
+export function sanitizeRoutingPreferences(input, fallback = DEFAULT_ROUTING_PREFERENCES) {
+	const base = { ...DEFAULT_ROUTING_PREFERENCES, ...(fallback || {}) };
+	if (!input || typeof input !== 'object' || Array.isArray(input)) return base;
+	const pick = (allowed, value, def) => (typeof value === 'string' && allowed.has(value) ? value : def);
+	const next = {
+		smartDetection: typeof input.smartDetection === 'boolean' ? input.smartDetection : Boolean(base.smartDetection),
+		plan: pick(PLAN_VALUES, input.plan, base.plan),
+		mode: pick(MODE_VALUES, input.mode, base.mode),
+		light: pick(LIGHT_VALUES, input.light, base.light),
+		credits: pick(CREDIT_VALUES, input.credits, base.credits),
+		configured: typeof input.configured === 'boolean'
+			? input.configured
+			: Boolean(base.configured || input.plan !== undefined || input.mode !== undefined || input.light !== undefined || input.credits !== undefined),
+	};
+	return next;
+}
+
 // Only this qualitative signal is passed to a lead. No balance, account ID or raw CLI output.
-export function quotaRouting(accounts, now = Date.now()) {
+export function quotaRouting(accounts, now = Date.now(), prefs = null) {
 	const codex = accounts.find(a => a.provider === 'codex');
 	const allowance = pressure(codex, now);
 	const gemini = pressure(accounts.find(a => a.provider === 'antigravity'), now);
@@ -123,16 +154,25 @@ export function quotaRouting(accounts, now = Date.now()) {
 	else if (allowance === 'empty') gpt = available ? 'credits' : depleted ? 'empty' : 'unknown';
 	else if (allowance === 'low' && available) gpt = 'ok';
 	let prefer = null;
+	const paidCredits = gpt === 'credits' && !credits?.unlimited;
 	if (gpt === 'empty' && ['ok', 'low'].includes(gemini)) prefer = 'antigravity';
+	else if (paidCredits && prefs?.credits === 'prefer' && ['ok', 'low'].includes(gemini)) prefer = 'antigravity';
 	if (gemini === 'empty' && ['ok', 'low', 'credits'].includes(gpt)) prefer = 'codex-worker';
 	const reasons = [];
-	if (gpt === 'credits') reasons.push(credits.unlimited ? 'GPT 可继续使用，积分不限量。' : 'GPT 仍可用，继续使用可能扣积分。');
+	if (gpt === 'credits') {
+		if (credits.unlimited) reasons.push('GPT 可继续使用，积分不限量。');
+		else if (prefs?.credits === 'prefer') reasons.push('GPT 套餐已用完且已设置尽量保留积分，适合的任务优先使用 Gemini 或 DeepSeek。');
+		else if (prefs?.credits === 'allow') reasons.push('GPT 套餐已用完，已允许继续使用可用积分。');
+		else reasons.push('GPT 仍可用，继续使用可能扣积分。');
+	}
 	if (codex?.spending_blocked) reasons.push('GPT 已达到消费限制。');
 	else if (gpt === 'empty') reasons.push('GPT 暂无可用套餐额度或积分。');
 	if (gemini === 'empty') reasons.push('Gemini 暂无可用额度。');
-	if (prefer) reasons.push('可用' + (prefer === 'antigravity' ? ' Gemini' : ' GPT') + ' 处理适合的任务。');
+	if (prefer && !(paidCredits && prefs?.credits === 'prefer')) {
+		reasons.push('可用' + (prefer === 'antigravity' ? ' Gemini' : ' GPT') + ' 处理适合的任务。');
+	}
 	if (gpt === 'unknown' || gemini === 'unknown') reasons.push('未确认的余量不作为换模型的依据。');
-	return { gpt, gemini, gpt_allowance: allowance, prefer, may_spend_credits: gpt === 'credits' && !credits.unlimited, advice: reasons.join('') };
+	return { gpt, gemini, gpt_allowance: allowance, prefer, may_spend_credits: paidCredits, advice: reasons.join('') };
 }
 
 async function fetchCodex() {
@@ -146,7 +186,7 @@ async function fetchGemini() {
 	return JSON.parse(stdout);
 }
 
-export function createUsageReader({ readCodex = fetchCodex, readGemini = fetchGemini, clock = Date.now } = {}) {
+export function createUsageReader({ readCodex = fetchCodex, readGemini = fetchGemini, clock = Date.now, getPolicy = () => null } = {}) {
 	let cached, pending, until = 0;
 	const read = async (provider, fn, parse, failure) => {
 		try { return parse(await fn(), new Date(clock()).toISOString()); }
@@ -164,7 +204,7 @@ export function createUsageReader({ readCodex = fetchCodex, readGemini = fetchGe
 			const expiry = Math.min(now + (accounts.some(a => a.error) ? 15_000 : 60_000),
 				...accounts.flatMap(a => [...a.windows.map(w => w.resets_at), ...a.balances.map(b => b.expires_at)]
 					.map(t => Date.parse(t)).filter(t => t > now)));
-			const routing = quotaRouting(accounts, now);
+			const routing = quotaRouting(accounts, now, getPolicy());
 			accounts.push(report('deepseek-harness', fetched_at, fs.existsSync(executables.doubao)
 				? '已安装，豆包 CLI 未提供可核验的额度。' : '未检测到豆包 CLI。'));
 			const result = { fetched_at, accounts, routing, deferred_automations: [] };
@@ -184,7 +224,12 @@ export function createUsageReader({ readCodex = fetchCodex, readGemini = fetchGe
 	};
 }
 
-const reader = createUsageReader();
+let policyReader = () => null;
+export function setUsagePolicyReader(fn) {
+	policyReader = typeof fn === 'function' ? fn : () => null;
+	reader.invalidate();
+}
+const reader = createUsageReader({ getPolicy: () => policyReader() });
 export const getHarnessUsageSnapshot = reader.snapshot;
 export const invalidateUsage = reader.invalidate;
 

@@ -1,0 +1,254 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fusion-test-'));
+process.env.FUSION_DATA_DIR = tempDir;
+
+const { store } = await import('../src/state.mjs');
+const { buildTurnPrompt, cancelQueuedTurn, chatSnapshot, sendChatMessage } = await import('../src/chats.mjs');
+const { isBackgroundPrompt } = await import('../src/history-identity.mjs');
+const { buildLeadToolPrompt, rememberScopedWorkerSession, resolveScopedWorkerSession, selectAutoPermissionOption } = await import('../src/workers.mjs');
+const { syncWorkbenchTurnPolicy, workbenchTurnPolicy } = await import('../src/codex-native.mjs');
+const { codexQuota, geminiQuota, quotaRouting, sanitizeRoutingPreferences } = await import('../src/usage.mjs');
+
+after(() => {
+	clearTimeout(store._saveTimer);
+	fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+test('non-Codex resumed turns send only the new message and notes delta instead of re-sending 20KB history', () => {
+	const messages = [
+		{ id: 1, sender_type: 'user', sender_name: '你', content: '第一轮问题', metadata: { turnId: 't1' } },
+		{ id: 2, sender_type: 'agent', sender_name: 'DeepSeek', content: '第一轮回答', metadata: { turnId: 't1' } },
+	];
+	const room = {
+		id: 'chat-a',
+		notes: '仅用中文回答',
+		turns: [{ id: 't1', worker: 'deepseek-v4-1-flash', status: 'completed', startedAt: '2026-12-20T01:00:00.000Z' }],
+		sessions: { 'deepseek-v4-1-flash': 'ds-sess-1' },
+		sessionNotes: { 'deepseek-v4-1-flash': '仅用中文回答' },
+	};
+
+	const turn2 = buildTurnPrompt({
+		room, worker: 'deepseek-v4-1-flash', turnId: 't2', userMessage: '继续第二步',
+		sessionId: 'ds-sess-1', messages, preferences: '简洁',
+	});
+	assert.equal(turn2.mode, 'resume');
+	assert.equal(turn2.prompt, '继续第二步');
+	assert.doesNotMatch(turn2.prompt, /第一轮问题|对话共享资料/);
+
+	room.notes = '仅用中文回答，限制 200 字';
+	const turn3 = buildTurnPrompt({
+		room, worker: 'deepseek-v4-1-flash', turnId: 't3', userMessage: '总结一下',
+		sessionId: 'ds-sess-1', messages,
+	});
+	assert.equal(turn3.mode, 'resume');
+	assert.match(turn3.prompt, /\[Fusion 共享笔记\]\n仅用中文回答，限制 200 字/);
+	assert.doesNotMatch(turn3.prompt, /第一轮问题/);
+});
+
+test('Codex resume after an intervening other-model turn bridges only the missed turn', () => {
+	const messages = [
+		{ id: 1, sender_type: 'user', sender_name: '你', content: '旧的 Codex 任务', metadata: { turnId: 't1' } },
+		{ id: 2, sender_type: 'agent', sender_name: 'Codex', content: '旧的 Codex 回复', metadata: { turnId: 't1' } },
+		{ id: 3, sender_type: 'user', sender_name: '你', content: '帮我翻译一句', metadata: { turnId: 't2' } },
+		{ id: 4, sender_type: 'agent', sender_name: 'DeepSeek', content: '翻译结果', metadata: { turnId: 't2' } },
+	];
+	const room = {
+		id: 'chat-b',
+		notes: '',
+		turns: [
+			{ id: 't1', worker: 'codex-worker', status: 'completed', startedAt: '2026-12-20T01:00:00.000Z' },
+			{ id: 't2', worker: 'deepseek-v4-1-flash', status: 'completed', startedAt: '2026-12-20T01:01:00.000Z' },
+		],
+		sessions: { 'codex-worker': 'codex-thread-1' },
+		sessionNotes: { 'codex-worker': '' },
+	};
+
+	const turn3 = buildTurnPrompt({
+		room, worker: 'codex-worker', turnId: 't3', userMessage: '回到代码修改',
+		sessionId: 'codex-thread-1', messages,
+	});
+	assert.equal(turn3.mode, 'delta');
+	assert.equal(isBackgroundPrompt(turn3.prompt), true);
+	assert.match(turn3.prompt, /帮我翻译一句/);
+	assert.match(turn3.prompt, /翻译结果/);
+	assert.doesNotMatch(turn3.prompt, /旧的 Codex 任务|旧的 Codex 回复/);
+	assert.match(turn3.withHistory(), /旧的 Codex 任务/);
+});
+
+test('shared context is isolated per conversation and includes room notes for sub-workers', () => {
+	store.state.chatRooms['chat-iso-a'] = { id: 'chat-iso-a', workspace: '/tmp/proj-a', notes: '对话 A 禁止修改公开 API', turns: [], sessions: {} };
+	store.state.chatRooms['chat-iso-b'] = { id: 'chat-iso-b', workspace: '/tmp/proj-b', notes: '', turns: [], sessions: {} };
+	store.upsertSharedContext({ key: 'spec', title: 'A 约束', value: '仅改前端', author: 'codex-worker', conversationId: 'chat-iso-a' });
+	store.upsertSharedContext({ key: 'spec', title: 'B 约束', value: '仅改后端', author: 'codex-worker', conversationId: 'chat-iso-b' });
+
+	const blockA = store.buildSharedContextPromptBlock('chat-iso-a');
+	assert.match(blockA, /本对话共享笔记:\n对话 A 禁止修改公开 API/);
+	assert.match(blockA, /A 约束.*仅改前端/);
+	assert.doesNotMatch(blockA, /B 约束|仅改后端/);
+
+	const blockB = store.buildSharedContextPromptBlock('chat-iso-b');
+	assert.match(blockB, /B 约束.*仅改后端/);
+	assert.doesNotMatch(blockB, /A 约束|仅改前端|对话 A 禁止修改公开 API/);
+});
+
+test('conversation-scoped child dispatches persist and resume their worker session without colliding in parallel', () => {
+	const mockState = { workspace: '/tmp/w', chatRooms: {}, delegations: [] };
+	const childRun = {
+		id: 'dlg_1', conversationId: 'chat-child', parentDelegationId: 'dlg_parent',
+		conversationTurnId: 'turn_1', workerId: 'deepseek-v4-1-flash',
+		model: 'person-deepseek-v4-1-flash-261017', nativeSessionId: 'ds-child-sess-1',
+	};
+	assert.equal(rememberScopedWorkerSession(mockState, childRun), true);
+
+	// Same worker & model resumes saved session.
+	assert.equal(resolveScopedWorkerSession(mockState, {
+		conversationId: 'chat-child', workerId: 'deepseek-v4-1-flash', model: 'person-deepseek-v4-1-flash-261017', delegationId: 'dlg_2',
+	}), 'ds-child-sess-1');
+
+	// Different model does not resume mismatched session.
+	assert.equal(resolveScopedWorkerSession(mockState, {
+		conversationId: 'chat-child', workerId: 'deepseek-v4-1-flash', model: 'person-qwen4-max', delegationId: 'dlg_3',
+	}), null);
+
+	// Concurrent active dispatch on the same session avoids colliding.
+	mockState.delegations.push({
+		id: 'dlg_2', status: 'running', workerId: 'deepseek-v4-1-flash', resumedSessionId: 'ds-child-sess-1',
+	});
+	assert.equal(resolveScopedWorkerSession(mockState, {
+		conversationId: 'chat-child', workerId: 'deepseek-v4-1-flash', model: 'person-deepseek-v4-1-flash-261017', delegationId: 'dlg_4',
+	}), null);
+
+	// Top-level lead turns are managed by chats.mjs, not child workerSessions.
+	assert.equal(rememberScopedWorkerSession(mockState, {
+		id: 'dlg_lead', conversationId: 'chat-child', conversationTurnId: 'turn_2',
+		workerId: 'codex-worker', model: 'gpt-6.2-sol', nativeSessionId: 'lead-thread',
+	}), false);
+});
+
+test('workbench syncs delegation and quota instructions on non-native turns and clears them for Ultra/persistent', async () => {
+	assert.match(workbenchTurnPolicy('gpt-6.2-sol', 'high', '优先用 DeepSeek'), /fusion_dispatch[\s\S]*优先用 DeepSeek/);
+	assert.equal(workbenchTurnPolicy('gpt-6.3-astra', 'ultra', '优先用 DeepSeek'), null);
+	assert.equal(workbenchTurnPolicy('gpt-6.3-astra', 'persistent', '优先用 DeepSeek'), null);
+
+	const calls = [];
+	const threads = new Map([['th-1', { model: 'gpt-6.2-sol', effort: 'high', modelProvider: 'openai', appliedPolicy: null }]]);
+	const request = async (method, params) => {
+		calls.push({ method, params });
+		return { thread: { id: params.threadId, modelProvider: 'openai' } };
+	};
+
+	// Turn 1 (high): injects leadInstructions + quota advice.
+	await syncWorkbenchTurnPolicy({ threads, request, threadId: 'th-1', model: 'gpt-6.2-sol', effort: 'high', readAdvice: async () => 'GPT 仍可用' });
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0].method, 'thread/resume');
+	assert.match(calls[0].params.developerInstructions, /fusion_report_plan/);
+	assert.match(calls[0].params.developerInstructions, /本轮额度建议：GPT 仍可用/);
+
+	// Turn 2 (same policy): no redundant thread/resume call.
+	await syncWorkbenchTurnPolicy({ threads, request, threadId: 'th-1', model: 'gpt-6.2-sol', effort: 'high', readAdvice: async () => 'GPT 仍可用' });
+	assert.equal(calls.length, 1);
+
+	// Turn 3 (switch to ultra): clears previously injected Fusion instructions.
+	await syncWorkbenchTurnPolicy({ threads, request, threadId: 'th-1', model: 'gpt-6.3-astra', effort: 'ultra', readAdvice: async () => '不应读取' });
+	assert.equal(calls.length, 2);
+	assert.equal(calls[1].params.developerInstructions, '');
+
+	// Fresh thread starting at persistent: untouched, zero RPC calls.
+	threads.set('th-native', { model: 'gpt-6.3-astra', effort: 'persistent', modelProvider: 'openai', appliedPolicy: null });
+	await syncWorkbenchTurnPolicy({ threads, request, threadId: 'th-native', model: 'gpt-6.3-astra', effort: 'persistent', readAdvice: async () => '不应读取' });
+	assert.equal(calls.length, 2);
+});
+
+test('chat messages can queue while a turn is running and be cancelled cleanly', () => {
+	const convId = 'chat-queue-test';
+	store.state.conversations.push({
+		id: convId, project_id: store.state.projects[0].id, title: '队列测试', created_at: '2026-12-20T01:00:00.000Z',
+		updated_at: '2026-12-20T01:00:00.000Z', participants: [],
+	});
+	store.state.chatRooms[convId] = {
+		id: convId, lead: 'deepseek-v4-1-flash', workspace: store.state.workspace, notes: '',
+		turns: [{ id: 'turn_running', clientId: 'c0', worker: 'deepseek-v4-1-flash', model: 'person-deepseek-v4-1-flash-261017', status: 'running' }],
+		sessions: {},
+	};
+
+	const queued = sendChatMessage(convId, { prompt: '下一条补充说明', clientId: 'q-client-1', turnLead: 'deepseek-v4-1-flash' });
+	assert.equal(queued.queued, true);
+	assert.equal(queued.status, 'queued');
+	assert.equal(chatSnapshot(convId).queuedTurns.length, 1);
+
+	// Idempotent by clientId.
+	const duplicate = sendChatMessage(convId, { prompt: '下一条补充说明', clientId: 'q-client-1', turnLead: 'deepseek-v4-1-flash' });
+	assert.equal(duplicate.id, queued.id);
+	assert.equal(chatSnapshot(convId).queuedTurns.length, 1);
+
+	// Non-queueable callers (such as scheduler) still receive 409 while busy.
+	assert.throws(() => sendChatMessage(convId, { prompt: '定时任务', clientId: 'q-client-2', turnLead: 'deepseek-v4-1-flash' }, { allowQueue: false }), /仍在回复/);
+
+	cancelQueuedTurn(convId, queued.id);
+	assert.equal(chatSnapshot(convId).queuedTurns.length, 0);
+});
+
+test('routing preferences sanitize cleanly and align backend quotaRouting with credit preferences', () => {
+	const sanitized = sanitizeRoutingPreferences({ smartDetection: true, plan: 'pro200', mode: 'bad', credits: 'prefer' });
+	assert.deepEqual(sanitized, { smartDetection: true, plan: 'pro200', mode: 'auto', light: 'current', credits: 'prefer', configured: true });
+
+	const now = Date.parse('2026-12-20T03:00:00Z');
+	const codex = codexQuota({
+		rateLimits: { planType: 'plus', credits: { balance: '25', hasCredits: true } },
+		rateLimitsByLimitId: { codex: { primary: { usedPercent: 100 } } },
+	}, new Date(now).toISOString());
+	const gemini = geminiQuota({
+		groups: [{ name: 'Gemini', buckets: [{ id: 'gemini-4', window: '5h', remaining_fraction: 0.8 }] }],
+	}, new Date(now).toISOString());
+
+	const defaultRoute = quotaRouting([codex, gemini], now);
+	assert.equal(defaultRoute.gpt, 'credits');
+	assert.equal(defaultRoute.prefer, null);
+
+	const preferRoute = quotaRouting([codex, gemini], now, { credits: 'prefer' });
+	assert.equal(preferRoute.prefer, 'antigravity');
+	assert.match(preferRoute.advice, /尽量保留积分/);
+
+	const allowRoute = quotaRouting([codex, gemini], now, { credits: 'allow' });
+	assert.equal(allowRoute.prefer, null);
+	assert.match(allowRoute.advice, /已允许继续使用可用积分/);
+});
+
+test('dynamic lead-tool prompt reflects active peer models and full tool list', () => {
+	const prompt = buildLeadToolPrompt('antigravity', null, {
+		select: (id) => id === 'codex-worker'
+			? { model: 'gpt-6.3-astra', effort: 'high' }
+			: { model: 'person-qwen4-max', effort: 'medium' },
+	});
+	assert.match(prompt, /fusion_dispatch_parallel/);
+	assert.match(prompt, /fusion_status/);
+	assert.match(prompt, /codex-worker \/ gpt-6\.3-astra \(high\)/);
+	assert.match(prompt, /deepseek-v4-1-flash \/ person-qwen4-max \(medium\)/);
+	assert.doesNotMatch(prompt, /antigravity \//);
+});
+
+test('Antigravity image ACP auto-permission allows safe tools and blocks destructive commands', () => {
+	const options = [
+		{ id: 'deny', kind: 'reject_once', name: 'Reject' },
+		{ id: 'once', kind: 'allow_once', name: 'Allow once' },
+		{ id: 'always', kind: 'allow_always', name: 'Allow always' },
+	];
+	assert.equal(selectAutoPermissionOption({ title: 'Read src/App.svelte', options }), 'once');
+	assert.equal(selectAutoPermissionOption({ title: 'Run rm -rf /tmp/workspace', options }), null);
+	assert.equal(selectAutoPermissionOption({ title: 'Run git push --force origin main', options }), null);
+	assert.equal(selectAutoPermissionOption({ title: 'Run sudo chmod 777 /etc', options }), null);
+});
+
+test('state store persists compact JSON asynchronously without pretty-print bloat', async () => {
+	await store.flushSave();
+	const raw = fs.readFileSync(path.join(tempDir, 'state.json'), 'utf8');
+	assert.equal(raw.includes('\n  '), false);
+	const parsed = JSON.parse(raw);
+	assert.equal(parsed.version, 1);
+	assert.equal(parsed.routingPreferences.credits, 'follow');
+});

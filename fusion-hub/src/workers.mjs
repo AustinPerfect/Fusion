@@ -346,8 +346,14 @@ function handleCodexLine(delegation, rawLine) {
 			const eventId = 'codex:' + (item.id ?? item.call_id ?? delegation.toolCalls);
 			recordWorkerTool(delegation, eventId, itemActivity(item), statusFrom(item.status, type === 'item.completed' ? 'completed' : 'running'));
 		} else if (item.type === 'agent_message' && item.text) {
-			delegation.output = item.text;
+			const prev = delegation.output || '';
+			const text = String(item.text);
+			const delta = text.startsWith(prev) ? text.slice(prev.length) : '';
+			delegation.output = text;
 			delegation.updatedAt = nowIso();
+			store.broadcastFusionEvent('delegation_delta', delta
+				? { id: delegation.id, workerId: delegation.workerId, delta }
+				: { id: delegation.id, workerId: delegation.workerId, text });
 			store.broadcastFusionEvent('delegation_update', delegation);
 		}
 	} else if (type === 'turn.completed' && parsed.usage) {
@@ -435,6 +441,59 @@ export function cancelDelegation(delegationId) {
 		notifyWaiters(delegationId, delegation);
 	}
 	return delegation;
+}
+
+const DESTRUCTIVE_PERMISSION = /\b(rm\s+-rf|git\s+push\s+(?:--force|-f)\b|git\s+reset\s+--hard|drop\s+(?:table|database)|mkfs\b|dd\s+if=|sudo\b)/i;
+
+export function selectAutoPermissionOption(request) {
+	if (!request?.options?.length) return null;
+	if (DESTRUCTIVE_PERMISSION.test(request.title || '')) return null;
+	const byKind = (kind) => request.options.find((opt) => opt.kind === kind)?.id;
+	return byKind('allow_once')
+		?? byKind('allow_always')
+		?? request.options.find((opt) => /^(allow|approve|accept|允许|同意)/i.test(opt.name || opt.id))?.id
+		?? null;
+}
+
+export function buildLeadToolPrompt(workerId, conversationId = null, { select = workerSelection } = {}) {
+	const preferences = conversationId ? store.state.chatRooms[conversationId]?.modelSettings : null;
+	const peerIds = ['antigravity', 'deepseek-v4-1-flash', 'codex-worker'].filter((id) => id !== workerId);
+	const peers = peerIds.map((id) => {
+		const sel = select(id, preferences, true);
+		return `${id} / ${sel.model}${sel.effort ? ` (${sel.effort})` : ''}`;
+	});
+	return '如需分工，用 shell 将 JSON 参数通过标准输入传给 node "$FUSION_TOOL" --lead-tool 工具名。'
+		+ '可调用 fusion_report_plan({plan,status})、fusion_dispatch({worker,model,effort,title,prompt})、'
+		+ 'fusion_dispatch_parallel({tasks,wait})、fusion_status({delegationId})、'
+		+ 'fusion_sync_event({kind,title})、fusion_shared_context({action,key,title,value})。'
+		+ `当前可派发节点与默认模型：${peers.join('、')}，不要重复派给自己。`;
+}
+
+export function resolveScopedWorkerSession(state, { conversationId, workerId, model, delegationId = null }) {
+	if (!conversationId || !workerId) return null;
+	const saved = state.chatRooms?.[conversationId]?.workerSessions?.[workerId];
+	if (!saved?.id) return null;
+	if (saved.model && model && saved.model !== model) return null;
+	const busy = (state.delegations || []).some((d) => d.id !== delegationId
+		&& ['queued', 'running'].includes(d.status)
+		&& d.workerId === workerId
+		&& (d.nativeSessionId === saved.id || d.resumedSessionId === saved.id));
+	return busy ? null : saved.id;
+}
+
+export function rememberScopedWorkerSession(state, delegation) {
+	if (!delegation?.conversationId || !delegation.nativeSessionId || delegation.isolatedReview || delegation.canvasOnly || delegation.ephemeralContinuation) return false;
+	if (delegation.conversationTurnId && !delegation.parentDelegationId) return false;
+	const room = (state.chatRooms[delegation.conversationId] ??= {
+		id: delegation.conversationId, lead: 'codex-worker', workspace: delegation.workspace || state.workspace,
+		notes: '', turns: [], sessions: {},
+	});
+	(room.workerSessions ??= {})[delegation.workerId] = {
+		id: delegation.nativeSessionId,
+		model: delegation.model,
+		updatedAt: delegation.finishedAt || nowIso(),
+	};
+	return true;
 }
 
 export async function dispatchToWorker({
@@ -568,9 +627,14 @@ export async function dispatchToWorker({
 	if (isLead && workerId !== 'codex-worker') {
 		if (advice) fullPrompt += '\n\n本轮额度建议：' + advice;
 		// Non-Codex CLIs do not necessarily have an MCP client configured.
-		fullPrompt += '\n\n如需分工，用 shell 将 JSON 参数通过标准输入传给 node "$FUSION_TOOL" --lead-tool 工具名。可调用 fusion_report_plan({plan,status})、fusion_dispatch({worker,model,effort,title,prompt})、fusion_sync_event({kind,title})、fusion_shared_context({action,key,title,value})。可选 antigravity / gemini-4-neon-high、deepseek-v4-1-flash / person-deepseek-v4-1-flash-261017、codex-worker / gpt-6.2-sol，不要重复派给自己。';
+		fullPrompt += '\n\n' + buildLeadToolPrompt(workerId, conversationId);
 	}
-	const resumeSessionId = resumeSession && !isolatedReview ? (conversationId ? scopedSessionId : ws?.sessionId || null) : null;
+	const isChildDelegation = Boolean(conversationId && !isolatedReview && !canvasOnly && (!conversationTurnId || parentDelegationId));
+	const effectiveScopedSession = scopedSessionId ?? (resumeSession && isChildDelegation
+		? resolveScopedWorkerSession(store.state, { conversationId, workerId, model: delegation.model, delegationId: delegation.id })
+		: null);
+	const resumeSessionId = resumeSession && !isolatedReview ? (conversationId ? effectiveScopedSession : ws?.sessionId || null) : null;
+	if (resumeSessionId) delegation.resumedSessionId = resumeSessionId;
 
 	const env = {
 		...process.env,
@@ -698,8 +762,15 @@ async function runAntigravityImages(run, prompt, images, resumeSessionId, env, g
 			await client.request('session/set_config_option', { sessionId, configId: effort.id, value: run.effort });
 		}
 		client.onPermission = (id) => {
-			appendStep(run, { kind: 'status', title: 'Antigravity 等待工具授权，请在扩展模型会话中继续此类操作' });
-			client.answer(id, null);
+			const req = client.permissions.get(id);
+			const choice = selectAutoPermissionOption(req);
+			if (choice) {
+				appendStep(run, { kind: 'status', title: `已按自动模式放行 Antigravity 操作：${req?.title || '工具请求'}` });
+				client.answer(id, choice);
+			} else {
+				appendStep(run, { kind: 'status', title: `已拦截高风险或需确认操作（${req?.title || '工具请求'}），请在扩展模型会话中继续` });
+				client.answer(id, null);
+			}
 		};
 		appendStep(run, { kind: 'status', title: '已向 Antigravity 发送图片' });
 		client.promptActive = true;
@@ -766,6 +837,9 @@ async function finalizeDelegation(delegation, { code, errorMessage, gitBefore })
 		gitState: gitAfter.repository ? 'available' : 'unavailable',
 	});
 
+	if (!failed) {
+		rememberScopedWorkerSession(store.state, delegation);
+	}
 	if (!failed && delegation.output.trim() && !delegation.isolatedReview && !delegation.conversationId) {
 		const summary = delegation.output.trim().slice(0, 600);
 		store.upsertSharedContext({

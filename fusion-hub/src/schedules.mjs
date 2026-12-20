@@ -39,7 +39,7 @@ const defaultBackend = {
 	},
 	busy: (id) => store.state.chatRooms[id]?.turns.some(activeTurn),
 	lookup: (id, key) => store.state.chatRooms[id]?.turns.find((turn) => turn.clientId === key),
-	send: (id, prompt, key, worker) => sendChatMessage(id, { prompt, clientId: key }, { worker }),
+	send: (id, prompt, key, worker) => sendChatMessage(id, { prompt, clientId: key }, { worker, allowQueue: false }),
 	changed: () => store.bumpRevision('schedules'),
 };
 

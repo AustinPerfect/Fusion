@@ -154,20 +154,57 @@ class UsageStore {
 	smartDetection = $state(false);
 	prefs = $state<Preferences>({ ...defaults });
 	configured = $state(false);
+	detectionEpoch = $state(0);
+	private hubSynced = false;
 
 	get policy() {
 		return routingPolicy(this.prefs, this.accounts.find(a => a.provider === 'codex'), this.routing, this.now);
+	}
+
+	private persistToHub(payload: Partial<Preferences> & { smartDetection?: boolean; configured?: boolean }) {
+		if (typeof fetch === 'undefined') return;
+		void fetch('/api/fusion/routing-preferences', {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(payload),
+		}).catch(() => {});
+	}
+
+	private async syncFromHub() {
+		if (this.hubSynced || typeof fetch === 'undefined') return;
+		this.hubSynced = true;
+		try {
+			const res = await fetch('/api/fusion/routing-preferences', { cache: 'no-store' });
+			if (!res.ok) return;
+			const data = await res.json();
+			if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.configured !== 'boolean') return;
+			if (data.configured || data.smartDetection) {
+				this.smartDetection = Boolean(data.smartDetection);
+				this.prefs = readPreferences(JSON.stringify(data));
+				this.configured = Boolean(data.configured);
+				try {
+					localStorage.setItem(LEAD_PREF, this.smartDetection ? '1' : '0');
+					if (this.configured) localStorage.setItem(POLICY_PREF, JSON.stringify(this.prefs));
+				} catch {}
+			} else if (this.configured || this.smartDetection) {
+				this.persistToHub({ ...this.prefs, smartDetection: this.smartDetection, configured: this.configured });
+			}
+		} catch {}
 	}
 
 	setPolicy(change: Partial<Preferences>) {
 		this.prefs = readPreferences(JSON.stringify({ ...this.prefs, ...change }));
 		this.configured = true;
 		try { localStorage.setItem(POLICY_PREF, JSON.stringify(this.prefs)); } catch { /* Session only. */ }
+		this.persistToHub({ ...this.prefs, smartDetection: this.smartDetection, configured: true });
+		if (change.credits !== undefined || change.plan !== undefined) void this.refresh(false);
 	}
 
 	setSmartDetection(value: boolean) {
 		this.smartDetection = value;
+		if (value) this.detectionEpoch += 1;
 		try { localStorage.setItem(LEAD_PREF, value ? '1' : '0'); } catch { /* Session only. */ }
+		this.persistToHub({ ...this.prefs, smartDetection: value, configured: this.configured });
 	}
 
 	get routing() {
@@ -216,6 +253,7 @@ class UsageStore {
 			this.hiddenIds = prefs.hiddenIds;
 			this.prefsLoaded = true;
 		}
+		void this.syncFromHub();
 		this.subscribers += 1;
 		if (this.subscribers === 1) {
 			this.start();
