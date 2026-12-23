@@ -4,14 +4,14 @@
 	import { page } from '$app/stores';
 	import {
 		Activity, Archive, CalendarClock, ChevronDown, Cpu, FolderOpen, ListTodo, MessageSquare, Monitor, Moon,
-		PanelLeft, Plus, Puzzle, Search, Settings2, Sun, Terminal, Waypoints, X,
+		PanelLeft, Pin, Plus, Puzzle, Search, Settings2, Sun, Terminal, Waypoints, X,
 	} from '@lucide/svelte';
 	import { getThemePreference, setThemePreference, type ThemePreference } from '$lib/theme';
 	import { subscribeLiveUpdates } from '$lib/liveUpdates';
 	import '$lib/fusion-desktop.css';
 	import FusionQuota from './FusionQuota.svelte';
 
-	type Session = { id: string; title: string; updatedAt: string; source: string | null; projectId: string | null; projectName: string | null };
+	type Session = { id: string; title: string; updatedAt: string; source: string | null; projectId: string | null; projectName: string | null; pinned?: boolean; matchSnippet?: string };
 	let { children }: { children: Snippet } = $props();
 	const routes = [
 		{ href: '/projects', label: '项目', icon: FolderOpen },
@@ -44,8 +44,14 @@
 	let activeSection = $derived($page.url.searchParams.get('view') === 'trash' ? '/history?view=trash' : activePath);
 	const draftHref = '/conversations/new';
 	const groups = $derived.by(() => {
+		if (query.trim()) {
+			return sessions.length ? [{ id: '__search__', name: '', entries: sessions }] : [];
+		}
+		const pinned = sessions.filter((row) => row.pinned);
 		const categorized = new Map<string, { id: string; name: string; entries: Session[] }>();
+		if (pinned.length) categorized.set('__pinned__', { id: '__pinned__', name: '已置顶', entries: pinned });
 		for (const row of sessions) {
+			if (row.pinned) continue;
 			const id = row.projectId || 'unassigned';
 			const group = categorized.get(id) ?? { id, name: row.projectName || '未归类', entries: [] };
 			group.entries.push(row);
@@ -168,7 +174,7 @@
 			</a>
 			<div class="fusion-search">
 				<Search size={15} />
-				<input type="search" bind:this={searchInput} bind:value={query} oninput={search} aria-label="搜索会话" placeholder="搜索会话" />
+				<input type="search" bind:this={searchInput} bind:value={query} oninput={search} aria-label="搜索会话" placeholder="搜索标题、项目或消息" />
 				{#if query}<button type="button" class="fusion-clear" aria-label="清除搜索" onclick={() => { query = ''; search(); searchInput?.focus(); }}><X size={14} /></button>{:else}<kbd>⌘K</kbd>{/if}
 			</div>
 			<nav class="fusion-section-links" aria-label="主要导航">
@@ -185,17 +191,25 @@
 				{/if}
 				<nav class="fusion-session-list" aria-label="会话列表">
 					{#each groups as group (group.id)}
-						<a class="fusion-project-label" href={'/projects?project=' + encodeURIComponent(group.id)} onclick={navigate}>{group.name}</a>
+						{#if group.id === '__pinned__'}
+							<div class="fusion-project-label fusion-pinned-label">{group.name}</div>
+						{:else if group.id !== '__search__'}
+							<a class="fusion-project-label" href={'/projects?project=' + encodeURIComponent(group.id)} onclick={navigate}>{group.name}</a>
+						{/if}
 						{#each group.entries as entry (entry.id)}
 						{@const href = '/conversations/' + encodeURIComponent(entry.id)}
-						<a class="fusion-session" href={href} aria-current={activePath === href ? 'page' : undefined} onclick={navigate}
+						<a class="fusion-session" class:fusion-session-rich={Boolean(entry.matchSnippet)} href={href} aria-current={activePath === href ? 'page' : undefined} onclick={navigate}
 							title={sourceNames[entry.source ?? ''] ? entry.title + ' · ' + sourceNames[entry.source ?? ''] : entry.title}>
 							{#if entry.source}
 									<i class="fusion-provider-dot" data-provider={entry.source === 'codex' ? 'codex-orchestrator' : entry.source === 'doubao' ? 'deepseek-v4-1-flash' : entry.source === 'claude-code' ? 'claude-code' : 'antigravity'} aria-label={sourceNames[entry.source]}></i>
 							{:else}
 								<MessageSquare size={13} strokeWidth={1.65} />
 							{/if}
-							<span>{entry.title}</span>
+							<div class="fusion-session-copy">
+								<span>{entry.title}</span>
+								{#if entry.matchSnippet}<small class="fusion-session-snippet">{entry.matchSnippet}</small>{/if}
+							</div>
+							{#if entry.pinned}<Pin size={11} class="shrink-0 opacity-65" aria-label="已置顶" />{/if}
 						</a>
 						{/each}
 					{/each}
@@ -241,4 +255,9 @@
 <style>
 	.fusion-project-label { display: block; margin: 7px 9px 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 640; color: hsl(var(--muted-foreground)); }
 	.fusion-project-label:hover { color: hsl(var(--foreground)); }
+	.fusion-pinned-label:hover { color: hsl(var(--muted-foreground)); }
+	.fusion-session-rich { padding-block: 5px; align-items: flex-start; }
+	.fusion-session-rich > i, .fusion-session-rich > :global(svg) { margin-top: 4px; }
+	.fusion-session-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+	.fusion-session-snippet { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: hsl(var(--muted-foreground)); opacity: .82; }
 </style>

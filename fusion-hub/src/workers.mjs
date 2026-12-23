@@ -677,6 +677,34 @@ export async function dispatchToWorker({
 		});
 		activeProcesses.set(delegation.id, child);
 
+		const configuredIdle = Number(process.env.FUSION_WORKER_IDLE_MS);
+		const idleTimeoutMs = Number.isFinite(configuredIdle) ? configuredIdle : 15 * 60_000;
+		let idleTimer = null;
+		let killTimer = null;
+		let idleTimedOut = false;
+		const resetIdle = () => {
+			if (!(idleTimeoutMs > 0)) return;
+			if (idleTimer) clearTimeout(idleTimer);
+			idleTimer = setTimeout(() => {
+				if (delegation.status !== 'running') return;
+				idleTimedOut = true;
+				const mins = Math.max(1, Math.round(idleTimeoutMs / 60_000));
+				delegation.error = `${def.title} 连续 ${mins} 分钟无响应，已自动终止以防卡死。`;
+				appendStep(delegation, { kind: 'error', title: delegation.error });
+				try { child.kill('SIGTERM'); } catch {}
+				killTimer = setTimeout(() => {
+					if (child.exitCode === null && child.signalCode === null) {
+						try { child.kill('SIGKILL'); } catch {}
+					}
+				}, 3_000);
+				killTimer.unref?.();
+			}, idleTimeoutMs);
+			idleTimer.unref?.();
+		};
+		resetIdle();
+		child.stdout.on('data', resetIdle);
+		child.stderr.on('data', resetIdle);
+
 		const rlOut = readline.createInterface({ input: child.stdout });
 		rlOut.on('line', (line) => {
 			const trimmed = line.trim();
@@ -699,9 +727,11 @@ export async function dispatchToWorker({
 		});
 
 		child.on('close', (code, signal) => {
+			if (idleTimer) clearTimeout(idleTimer);
+			if (killTimer) clearTimeout(killTimer);
 			activeProcesses.delete(delegation.id);
 			if (delegation.status === 'cancelled') return;
-			if (resume && onResumeConflict && code !== 0 && !signal && safeResumeConflict(delegation, stderrTail + '\n' + (delegation.error || ''))) {
+			if (resume && onResumeConflict && code !== 0 && !signal && !idleTimedOut && safeResumeConflict(delegation, stderrTail + '\n' + (delegation.error || ''))) {
 				// Only a rejected open with zero work is retryable. Never take over the desktop's writer.
 				delegation.ephemeralContinuation = true;
 				delegation.syncToCodex = false;

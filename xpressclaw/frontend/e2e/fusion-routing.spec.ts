@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { defaults, identifyPlan, routingPolicy, readPreferences, type Preferences } from '../src/lib/fusionPolicy';
 import type { UsageAccountReport } from '../src/lib/api';
-import { detectLead, supported } from '../src/lib/fusionRouting';
+import { detectLead, explainLead, supported } from '../src/lib/fusionRouting';
 
 const gpt = { id: 'codex-worker', available: true, model: 'gpt' };
 const gemini = { id: 'antigravity', available: true, model: 'gemini-4-neon-high' };
@@ -188,4 +188,117 @@ test('the new chat picker previews the actual turn and keeps local preferences a
 	await dialog.getByRole('button', { name: '刷新额度' }).click();
 	await dialog.getByRole('button', { name: '关闭额度窗口' }).click();
 	await expect(page.getByText(/本轮继续使用 GPT 可能消耗积分/)).toBeVisible();
+});
+
+test('explainLead provides concise reasons matching detectLead decisions', () => {
+	expect(explainLead(models, ds.id, '翻译', true, credits)).toMatchObject({ pick: gpt, reason: /含图片/ });
+	expect(explainLead(models, gpt.id, '执行测试', false, { ...credits, gpt: 'empty', prefer: 'antigravity', may_spend_credits: false }))
+		.toMatchObject({ pick: gemini, reason: /GPT 额度已耗尽/ });
+	expect(explainLead(models, gpt.id, '帮我翻译一下', false, ok, plan('Pro 100')))
+		.toMatchObject({ pick: ds, reason: /轻量文字分流/ });
+	expect(explainLead([sol], sol.id, '翻译短句', false, ok, plan('Plus'), directory))
+		.toMatchObject({ pick: { id: gpt.id, model: 'gpt-6-luna' }, reason: /轻量 GPT/ });
+});
+
+test('Saturn chat UI shows routing reason, pinned sidebar group, search snippets, export link and metrics', async ({ page }) => {
+	let pinned = false;
+	const makeChat = () => ({
+		id: 'chat-saturn-ui',
+		canonicalId: 'chat-saturn-ui',
+		title: 'Saturn 验证对话',
+		pinned,
+		lead: sol.id,
+		workspace: '/demo',
+		notes: '不要改动公开接口',
+		sharedContext: [],
+		protected: false,
+		trashAt: null,
+		imported: null,
+		codexChoices: directory,
+		models: [
+			{ ...sol, name: 'Codex', hasSession: true },
+			{ ...ds, name: 'DeepSeek', hasSession: false },
+			{ ...gemini, name: 'Antigravity', hasSession: true },
+		],
+		metrics: {
+			totalRuns: 3,
+			totalToolCalls: 5,
+			changedFiles: ['a.mjs', 'b.svelte'],
+			inputTokens: 1200,
+			outputTokens: 600,
+			cachedTokens: 400,
+			totalTokens: 1800,
+			workers: [
+				{ worker: 'codex-worker', models: ['gpt-6.2-sol'], runs: 2, toolCalls: 4, fileCount: 2, inputTokens: 900, outputTokens: 400, cachedTokens: 400, totalTokens: 1300 },
+				{ worker: 'deepseek-v4-1-flash', models: ['person-deepseek-v4-1-flash'], runs: 1, toolCalls: 1, fileCount: 0, inputTokens: 300, outputTokens: 200, cachedTokens: 0, totalTokens: 500 },
+			],
+		},
+		messages: [],
+		hasEarlier: false,
+		turns: [],
+		queuedTurns: [],
+		reviews: [],
+		linkedRuns: [],
+		relatedRuns: [],
+	});
+
+	await page.route('**/api/**', async r => {
+		const url = new URL(r.request().url());
+		const path = url.pathname;
+		if (path === '/api/auth/bootstrap') return r.fulfill({ json: { instance_id: 'fusion-local', authentication_enabled: false } });
+		if (path === '/api/health') return r.fulfill({ json: { status: 'ok', release: 'Saturn', version: '0.9.0' } });
+		if (path === '/api/usage') return r.fulfill({ json: {
+			fetched_at: new Date().toISOString(), accounts: [{ ...account('plus'), windows: [] }],
+			routing: ok, deferred_automations: [],
+		} });
+		if (path === '/api/fusion/routing-preferences') {
+			return r.fulfill({ json: { smartDetection: true, plan: 'plus', mode: 'save', light: 'current', credits: 'follow', configured: true } });
+		}
+		if (path === '/api/fusion/chats') {
+			const q = url.searchParams.get('q') || '';
+			if (q) {
+				return r.fulfill({ json: [{ id: 'chat-saturn-ui', title: 'Saturn 验证对话', updatedAt: '2026-12-23T01:00:00Z', source: null, projectId: 'p1', projectName: 'Fusion', pinned, matchSnippet: '命中正文片段 preview' }] });
+			}
+			return r.fulfill({ json: [
+				{ id: 'chat-saturn-ui', title: 'Saturn 验证对话', updatedAt: '2026-12-23T01:00:00Z', source: null, projectId: 'p1', projectName: 'Fusion', pinned },
+				{ id: 'chat-other', title: '普通对话', updatedAt: '2026-12-23T00:00:00Z', source: null, projectId: 'p1', projectName: 'Fusion', pinned: false },
+			] });
+		}
+		if (path === '/api/fusion/chats/chat-saturn-ui') {
+			if (r.request().method() === 'PATCH') {
+				const body = r.request().postDataJSON();
+				if (typeof body.pinned === 'boolean') pinned = body.pinned;
+			}
+			return r.fulfill({ json: makeChat() });
+		}
+		return r.fulfill({ json: [] });
+	});
+
+	await page.goto('/conversations/chat-saturn-ui');
+	await expect(page.getByText('Saturn 0.9.0')).toBeVisible();
+
+	// Explainable routing reason + one-click revert.
+	await page.getByRole('textbox', { name: '发给当前主控' }).fill('请把这段话翻译成英文');
+	await expect(page.getByText(/智能检测 · 轻量文字分流/)).toBeVisible();
+	await page.getByRole('button', { name: '沿用原主控' }).click();
+	await expect(page.getByText(/智能检测 · 轻量文字分流/)).toBeHidden();
+
+	// Pin conversation & verify export Markdown link in menu.
+	await page.locator('.fusion-chat-more summary').click();
+	await expect(page.getByRole('link', { name: '导出 Markdown' })).toHaveAttribute('href', '/api/fusion/chats/chat-saturn-ui/export');
+	await page.getByRole('button', { name: '置顶对话' }).click();
+	await expect(page.locator('h1').getByLabel('已置顶')).toBeVisible();
+
+	// Search sidebar shows snippet preview.
+	const search = page.getByRole('searchbox', { name: '搜索会话' });
+	await search.fill('preview');
+	await expect(page.getByText('命中正文片段 preview')).toBeVisible();
+	await page.getByRole('button', { name: '清除搜索' }).click();
+	await expect(page.locator('.fusion-pinned-label')).toHaveText('已置顶');
+
+	// Activity panel shows multi-model metrics card.
+	await page.getByRole('button', { name: '对话详情' }).click();
+	const metrics = page.getByRole('region', { name: '本对话多模型统计' });
+	await expect(metrics).toContainText('3 次执行');
+	await expect(metrics).toContainText('工具 5 次 · 改动 2 个文件 · 1.8K tokens（缓存 400）');
 });

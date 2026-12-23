@@ -8,7 +8,8 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fusion-test-'));
 process.env.FUSION_DATA_DIR = tempDir;
 
 const { store } = await import('../src/state.mjs');
-const { buildTurnPrompt, cancelQueuedTurn, chatSnapshot, forkChat, sendChatMessage, updateChat } = await import('../src/chats.mjs');
+const { buildTurnPrompt, cancelQueuedTurn, chatSnapshot, conversationMetrics, exportChatMarkdown, forkChat, listChats, sendChatMessage, updateChat } = await import('../src/chats.mjs');
+const { formatReviewMessage } = await import('../src/reviews.mjs');
 const { isBackgroundPrompt } = await import('../src/history-identity.mjs');
 const { buildLeadToolPrompt, rememberScopedWorkerSession, resolveScopedWorkerSession, selectAutoPermissionOption } = await import('../src/workers.mjs');
 const { syncWorkbenchTurnPolicy, workbenchTurnPolicy } = await import('../src/codex-native.mjs');
@@ -317,4 +318,91 @@ test('forkChat copies notes, history and scoped sharedContext into an isolated b
 	assert.deepEqual(store.state.chatRooms[summary.id].sessions, {});
 	assert.throws(() => forkChat('new'), /不支持派生分支/);
 	assert.throws(() => forkChat('conv-codex-main'), /不支持派生分支/);
+});
+
+test('listChats supports full-text search across notes and messages and sorts pinned chats first', () => {
+	const pinnedId = 'chat-saturn-pin';
+	const bodyId = 'chat-saturn-body';
+	const titleId = 'chat-saturn-title';
+	store.state.conversations.push(
+		{ id: pinnedId, project_id: store.state.projects[0].id, title: '日常入口', created_at: '2026-12-23T01:00:00.000Z', updated_at: '2026-12-23T01:00:00.000Z', participants: [] },
+		{ id: bodyId, project_id: store.state.projects[0].id, title: '后端排查', created_at: '2026-12-23T02:00:00.000Z', updated_at: '2026-12-23T02:00:00.000Z', participants: [] },
+		{ id: titleId, project_id: store.state.projects[0].id, title: 'Saturn 检索验证', created_at: '2026-12-23T01:30:00.000Z', updated_at: '2026-12-23T01:30:00.000Z', participants: [] },
+	);
+	store.state.chatRooms[pinnedId] = { id: pinnedId, lead: 'codex-worker', workspace: store.state.workspace, notes: '关键里程碑口令：saturn-note-key', turns: [], sessions: {} };
+	store.state.chatRooms[bodyId] = { id: bodyId, lead: 'codex-worker', workspace: store.state.workspace, notes: '', turns: [], sessions: {} };
+	store.state.chatRooms[titleId] = { id: titleId, lead: 'codex-worker', workspace: store.state.workspace, notes: '', turns: [], sessions: {} };
+	store.state.conversationMessages[bodyId] = [
+		{ id: 1, conversation_id: bodyId, sender_type: 'user', sender_id: 'user', sender_name: '你', content: '排查 Saturn 检索验证 的偶发超时', message_type: 'message', created_at: '2026-12-23T02:01:00.000Z' },
+	];
+
+	updateChat(pinnedId, { pinned: true });
+	const recent = listChats('');
+	assert.equal(recent[0].id, pinnedId);
+	assert.equal(recent[0].pinned, true);
+
+	const noteHits = listChats('saturn-note-key');
+	assert.equal(noteHits.length, 1);
+	assert.equal(noteHits[0].id, pinnedId);
+	assert.match(noteHits[0].matchSnippet, /笔记：.*saturn-note-key/);
+
+	const rankedHits = listChats('Saturn 检索验证');
+	assert.equal(rankedHits[0].id, titleId);
+	assert.equal(rankedHits[1].id, bodyId);
+	assert.match(rankedHits[1].matchSnippet, /偶发超时/);
+});
+
+test('conversationMetrics deduplicates runs and aggregates per-worker tools, files and tokens', () => {
+	const metrics = conversationMetrics(
+		[
+			{ id: 't1', delegationId: 'dlg-1', worker: 'codex-worker', model: 'gpt-6.2-sol', recordedRun: { toolCalls: 2, files: ['a.mjs'], usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 } } },
+			{ id: 't2', worker: 'deepseek-v4-1-flash', model: 'person-deepseek-v4-1-flash', recordedRun: { toolCalls: 1, files: ['b.mjs'], usage: { input_tokens: 40, output_tokens: 20 } } },
+		],
+		[
+			{ id: 'dlg-1', workerId: 'codex-worker', model: 'gpt-6.2-sol', toolCalls: 2, changedFiles: ['a.mjs'], usage: { input_tokens: 100, output_tokens: 50, cached_read_tokens: 30, total_tokens: 150 } },
+			{ id: 'dlg-2', workerId: 'antigravity', model: 'gemini-4-neon-high', toolCalls: 3, changedFiles: ['a.mjs', 'c.svelte'], usage: { input_tokens: 200, output_tokens: 100, cache_read_tokens: 50, total_tokens: 300 } },
+		],
+	);
+	assert.equal(metrics.totalRuns, 3);
+	assert.equal(metrics.totalToolCalls, 6);
+	assert.deepEqual(metrics.changedFiles.sort(), ['a.mjs', 'b.mjs', 'c.svelte']);
+	assert.equal(metrics.totalTokens, 510);
+	assert.equal(metrics.cachedTokens, 80);
+	const codex = metrics.workers.find((w) => w.worker === 'codex-worker');
+	assert.equal(codex.runs, 1);
+	assert.equal(codex.cachedTokens, 30);
+});
+
+test('exportChatMarkdown renders notes, scoped sharedContext, transcript and changed files', () => {
+	const convId = 'chat-saturn-export';
+	store.state.conversations.push({
+		id: convId, project_id: store.state.projects[0].id, title: 'Saturn 发布记录',
+		created_at: '2026-12-23T03:00:00.000Z', updated_at: '2026-12-23T03:00:00.000Z', participants: [],
+	});
+	store.state.chatRooms[convId] = { id: convId, lead: 'codex-worker', workspace: store.state.workspace, notes: '仅改前后端核心路径', turns: [], sessions: {} };
+	store.upsertSharedContext({ key: 'release-tag', title: '发布标签', value: 'saturn-0.9.0', author: 'user', conversationId: convId });
+	store.state.conversationMessages[convId] = [
+		{ id: 1, conversation_id: convId, sender_type: 'user', sender_id: 'user', sender_name: '你', content: '生成变更摘要', message_type: 'message', created_at: '2026-12-23T03:01:00.000Z' },
+		{ id: 2, conversation_id: convId, sender_type: 'agent', sender_id: 'codex-worker', sender_name: 'Codex', content: '已完成打包验证', message_type: 'response', created_at: '2026-12-23T03:02:00.000Z', metadata: { model: 'gpt-6.2-sol', files: ['README.md'] } },
+	];
+	const exported = exportChatMarkdown(convId);
+	assert.equal(exported.filename, 'Saturn 发布记录.md');
+	assert.match(exported.markdown, /# Saturn 发布记录/);
+	assert.match(exported.markdown, /## 共享笔记[\s\S]*仅改前后端核心路径/);
+	assert.match(exported.markdown, /发布标签.*saturn-0\.9\.0/);
+	assert.match(exported.markdown, /### Codex · gpt-6\.2-sol[\s\S]*已完成打包验证[\s\S]*`README\.md`/);
+});
+
+test('formatReviewMessage formats structured dual-model conclusions cleanly', () => {
+	const formatted = formatReviewMessage({
+		recommendation: { text: '先合并 A 补丁', sources: ['a1'] },
+		agreements: [{ text: '需要保留向后兼容', sources: ['a1', 'a2'] }],
+		disagreements: [{ text: '缓存策略存在取舍', sources: ['a1', 'a2'] }],
+		pending: [{ text: '补一条高并发压测', sources: ['a2'] }],
+	});
+	assert.match(formatted, /\*\*推荐结论\*\*[\s\S]*先合并 A 补丁/);
+	assert.match(formatted, /\*\*一致意见\*\*[\s\S]*- 需要保留向后兼容/);
+	assert.match(formatted, /\*\*分歧与判断\*\*[\s\S]*- 缓存策略存在取舍/);
+	assert.match(formatted, /\*\*待验证事项\*\*[\s\S]*- 补一条高并发压测/);
+	assert.equal(formatReviewMessage(null, '回退文本'), '回退文本');
 });

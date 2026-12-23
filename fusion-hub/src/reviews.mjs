@@ -205,6 +205,21 @@ export function parseConclusion(output, sources) {
 	}
 }
 
+export function formatReviewMessage(conclusion, fallback = '复核结束。') {
+	if (!conclusion?.recommendation?.text) return fallback;
+	const lines = ['**推荐结论**', '', conclusion.recommendation.text];
+	if (conclusion.agreements?.length) {
+		lines.push('', '**一致意见**', ...conclusion.agreements.map((item) => `- ${item.text}`));
+	}
+	if (conclusion.disagreements?.length) {
+		lines.push('', '**分歧与判断**', ...conclusion.disagreements.map((item) => `- ${item.text}`));
+	}
+	if (conclusion.pending?.length) {
+		lines.push('', '**待验证事项**', ...conclusion.pending.map((item) => `- ${item.text}`));
+	}
+	return lines.join('\n');
+}
+
 async function runRound(review, round, source) {
 	try {
 		const prompt = reviewPrompt(review, round, source);
@@ -226,7 +241,7 @@ async function runRound(review, round, source) {
 	} finally {
 		round.finishedAt = nowIso();
 		if (review.conversationId) {
-			const summary = round.conclusion?.recommendation.text || round.synthesis?.output || round.error || '复核结束。';
+			const summary = formatReviewMessage(round.conclusion, round.synthesis?.output || round.error || '复核结束。');
 			store.addConversationMessage({
 				conversationId: review.conversationId, senderId: round.synthesis ? 'codex-worker' : 'fusion-hub', senderName: round.synthesis ? 'Codex 汇总' : '双模型核对',
 				content: summary, messageType: round.status === 'completed' ? 'response' : 'error',

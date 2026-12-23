@@ -20,7 +20,7 @@ import { generateFusionModelCatalog, listAvailablePrimaryModels, watchCodexModel
 import { handleCodexProxyRequest } from './codex-proxy.mjs';
 import { createReview, followUpReview, getReview, listReviews, ReviewError } from './reviews.mjs';
 import { listPrompts } from './prompt-library.mjs';
-import { nativeConversationWork, cancelChatTurn, cancelQueuedTurn, retryChatTurn, forkChat, chatModelSettings, chatSnapshot, createChat, listChats, sendChatMessage, setChatTrash, startChatReview, updateChat, ChatError } from './chats.mjs';
+import { nativeConversationWork, cancelChatTurn, cancelQueuedTurn, retryChatTurn, forkChat, exportChatMarkdown, chatModelSettings, chatSnapshot, createChat, listChats, sendChatMessage, setChatTrash, startChatReview, updateChat, ChatError } from './chats.mjs';
 
 import { isBackgroundConversation, isImportedChat, listHistory, refreshConversationHistory, startCodexMirror, startHistoryImport, startProviderMirrors } from './history-import.mjs';
 import { ConversationLinkError, canonicalConversation, initializeConversationLinks, linkSettings, linksForView, updateConversationLinks } from './conversation-links.mjs';
@@ -694,11 +694,20 @@ const server = http.createServer(async (req, res) => {
 			return sendJson(res, 405, { error: '画布接口不支持此请求。' });
 		}
 
-		const chatMatch = pathname.match(/^\/api\/fusion\/chats\/([^/]+)(?:\/(turns|reviews|queue|fork)(?:\/([^/]+)(?:\/(cancel|retry))?)?)?$/);
+		const chatMatch = pathname.match(/^\/api\/fusion\/chats\/([^/]+)(?:\/(turns|reviews|queue|fork|export)(?:\/([^/]+)(?:\/(cancel|retry))?)?)?$/);
 		if (chatMatch) {
 			const id = decodeURIComponent(chatMatch[1]);
 			const [, , operation, itemId, action] = chatMatch;
 			if (id === 'conv-codex-main' && method !== 'GET') return sendJson(res, 410, { error: '旧任务记录只供查阅，请新建对话。' });
+			if (method === 'GET' && operation === 'export' && !itemId) {
+				const { filename, markdown } = exportChatMarkdown(id);
+				res.writeHead(200, {
+					'Content-Type': 'text/markdown; charset=utf-8',
+					'Content-Disposition': `attachment; filename="fusion-chat.md"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+					'Cache-Control': 'no-store',
+				});
+				return res.end(markdown);
+			}
 			if (!operation && method === 'GET') {
 				const before = Number(url.searchParams.get('before'));
 				if (!(before > 0)) {

@@ -3,7 +3,7 @@
 	import { onMount, tick, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
-	import { Activity, ArrowUp, CalendarClock, Check, ChevronDown, Copy, Cpu, FolderOpen, Frame, GitBranch, GitFork, MoreHorizontal, PanelRight, Pencil, Plus, RefreshCw, ShieldCheck, Square, Trash2, X } from '@lucide/svelte';
+	import { Activity, ArrowUp, CalendarClock, Check, ChevronDown, Copy, Cpu, Download, FolderOpen, Frame, GitBranch, GitFork, MoreHorizontal, PanelRight, Pencil, Pin, PinOff, Plus, RefreshCw, ShieldCheck, Square, Trash2, X } from '@lucide/svelte';
 	import type { ConversationMessage, ImageAttachmentUpload } from '$lib/api';
 	import { imageDataUrl } from '$lib/imageAttachments';
 	import { clearComposerDraft, loadComposerDraft, loadComposerTarget, saveComposerDraft, saveComposerTarget } from '$lib/composerDrafts';
@@ -11,7 +11,7 @@
 	import { renderContent } from '$lib/formatMessage';
 	import FusionModelSettings from './FusionModelSettings.svelte';
 	import FusionQuota from './FusionQuota.svelte';
-	import { detectLead, supported, type CodexChoice } from '$lib/fusionRouting';
+	import { explainLead, supported, type CodexChoice } from '$lib/fusionRouting';
 	import { modes } from '$lib/fusionPolicy';
 	import { usageStore } from '$lib/stores/usage.svelte';
 	import FusionActivityGroup, { readableModel } from './FusionActivityGroup.svelte';
@@ -37,7 +37,13 @@
 	type SyncEntry = { kind: string; detail: string; plugin?: string; files: string[] };
 	type Snapshot = {
 		title: string | null; workspace: string; lead: string; notes: string;
+		pinned?: boolean;
 		sharedContext?: { key: string; title: string; value: string }[];
+		metrics?: {
+			totalRuns: number; totalToolCalls: number; changedFiles: string[];
+			inputTokens: number; outputTokens: number; cachedTokens: number; totalTokens: number;
+			workers: { worker: string; models: string[]; runs: number; toolCalls: number; fileCount: number; inputTokens: number; outputTokens: number; cachedTokens: number; totalTokens: number }[];
+		};
 		protected: boolean; trashAt: string | null;
 		nativeThreadId?: string;
 		canonicalId?: string; sources?: string[]; grouped?: boolean; relatedRuns?: Run[];
@@ -76,7 +82,18 @@
 	let editingTitle = $state(false);
 	let titleDraft = $state('');
 	let savingTitle = $state(false);
+	let pinning = $state(false);
 	let forking = $state(false);
+	const workerLabels: Record<string, string> = {
+		'codex-worker': 'Codex',
+		antigravity: 'Antigravity',
+		'deepseek-v4-1-flash': 'DeepSeek',
+	};
+	function formatTokens(count: number) {
+		if (count >= 1_000_000) return (count / 1_000_000).toFixed(1) + 'M';
+		if (count >= 1_000) return (count / 1_000).toFixed(1) + 'K';
+		return String(count);
+	}
 	let copiedKey = $state('');
 	let copyTimer: ReturnType<typeof setTimeout> | undefined;
 	let draftWorkspace = $state('');
@@ -147,8 +164,10 @@
 	let draftKey = $derived(`fusion.chat.${conversationId}${draftProject ? '.' + draftProject : ''}`);
 	// Manual selections pin just this conversation until the user resumes detection.
 	let detecting = $derived(usageStore.smartDetection && !draftLead);
-	let autoPick = $derived(detecting && chat
-		? detectLead(chat.models, chat.lead, draft, images.length > 0, usageStore.routing, usageStore.policy, chat.codexChoices) : undefined);
+	let leadDecision = $derived(detecting && chat
+		? explainLead(chat.models, chat.lead, draft, images.length > 0, usageStore.routing, usageStore.policy, chat.codexChoices)
+		: { pick: undefined, reason: '' });
+	let autoPick = $derived(leadDecision.pick);
 	let activeLead = $derived(autoPick?.id ?? chat?.lead);
 	let lastDetectionEpoch = 0;
 	$effect(() => {
@@ -170,6 +189,7 @@
 	let baseLead = $derived(chat?.models.find((model) => model.id === activeLead));
 	let turnModel = $derived(autoPick?.id === 'codex-worker' && autoPick.model !== baseLead?.model
 		? { model: autoPick.model, effort: autoPick.effort } : undefined);
+	let routingReason = $derived(leadDecision.reason && chat && (activeLead !== chat.lead || Boolean(turnModel)) ? leadDecision.reason : '');
 	let matchingLead = $derived(baseLead && turnModel ? { ...baseLead, ...turnModel } : baseLead);
 	let staleChoice = $derived(matchingLead?.id === 'codex-worker' && !supported(matchingLead, chat?.codexChoices));
 	let creditWarning = $derived(matchingLead?.id === 'codex-worker' && usageStore.routing?.may_spend_credits);
@@ -497,6 +517,17 @@
 		finally { savingTitle = false; }
 	}
 
+	async function togglePin() {
+		if (pinning || isNew || !chat) return;
+		pinning = true;
+		error = '';
+		lastRequest += 1;
+		try {
+			chat = await request<Snapshot>('', 'PATCH', { pinned: !chat.pinned });
+		} catch (caught) { error = (caught as Error).message; }
+		finally { pinning = false; }
+	}
+
 	async function forkConversation() {
 		if (forking || isNew) return;
 		forking = true;
@@ -670,7 +701,10 @@
 					<button type="button" disabled={savingTitle} class="text-xs text-muted-foreground" onclick={() => (editingTitle = false)}>取消</button>
 				</form>
 			{:else}
-				<h1 title={roomTitle}>{roomTitle}</h1>
+				<h1 title={roomTitle} class="flex items-center gap-1.5">
+					{#if chat?.pinned}<Pin size={13} class="shrink-0 text-primary" aria-label="已置顶" />{/if}
+					<span class="min-w-0 truncate">{roomTitle}</span>
+				</h1>
 			{/if}
 			{#if chat?.imported}
 				<p>{chat.imported.label}{#if chat.imported.syncedAt} <span>· 本机同步至 <time datetime={chat.imported.syncedAt}>{syncDate.format(new Date(chat.imported.syncedAt))}</time></span>{:else} <span>· 本机历史</span>{/if}{#if chat.messageCount !== undefined} <span>· {chat.messageCount} 条消息</span>{/if}</p>
@@ -727,9 +761,14 @@
 								<button type="button" class="fusion-toolbar-button" onclick={() => { closeMenu(); titleDraft = roomTitle; editingTitle = true; }}>
 									<Pencil size={15} />重命名对话
 								</button>
+								<button type="button" class="fusion-toolbar-button" disabled={pinning} onclick={() => { closeMenu(); void togglePin(); }}>
+									{#if chat.pinned}<PinOff size={15} />取消置顶{:else}<Pin size={15} />置顶对话{/if}
+								</button>
 								<button type="button" class="fusion-toolbar-button" disabled={forking} onclick={() => { closeMenu(); void forkConversation(); }}>
 									<GitFork size={15} />{forking ? '正在创建分支…' : '分支到新对话'}
 								</button>
+								<a class="fusion-toolbar-button" href={'/api/fusion/chats/' + encodeURIComponent(chat.canonicalId || conversationId) + '/export'} download
+									onclick={closeMenu}><Download size={15} />导出 Markdown</a>
 								{#if chat.imported || chat.sources?.length}
 									<button type="button" class="fusion-toolbar-button" aria-label="同步原对话" title="同步原对话" disabled={chat.historySync?.status === 'checking'} onclick={() => { closeMenu(); void load(false, true); }}><RefreshCw size={15} />同步原对话</button>
 								{/if}
@@ -1004,6 +1043,15 @@
 							{:else if creditWarning}
 								<p class="px-3 pb-2 text-xs text-muted-foreground" role="status">仍有可用积分，本轮继续使用 GPT 可能消耗积分。</p>
 							{/if}
+							{#if routingReason && !staleChoice && !imageUnsupported}
+								<div class="flex items-center justify-between gap-2 px-3 pb-2 text-xs text-muted-foreground" role="status">
+									<span class="min-w-0 truncate">智能检测 · {routingReason}</span>
+									{#if chat.models.find((model) => model.id === chat?.lead)?.available}
+										<button type="button" class="shrink-0 text-primary hover:underline" disabled={selectingLead || sending}
+											onclick={() => { if (chat) void changeLead(chat.lead); }}>沿用原主控</button>
+									{/if}
+								</div>
+							{/if}
 							{#if imageUnsupported}<p class="px-3 pb-2 text-xs text-muted-foreground" role="status">发图片时请选 Codex 或 Antigravity。豆包 CLI 当前只接收文字。</p>{/if}
 						</div>
 						<div class="fusion-compose-foot">
@@ -1037,6 +1085,32 @@
 					<div class="fusion-panel-body">
 						{#if panel === 'activity'}
 							{#if !isNew}<a class="text-xs text-primary hover:underline" href={'/settings?group=' + encodeURIComponent(conversationId) + '#fusion-conversations'}>管理对话关联</a>{/if}
+							{#if chat.metrics && chat.metrics.totalRuns > 0}
+								<section class="fusion-node" aria-label="本对话多模型统计">
+									<div class="fusion-node-header">
+										<strong>本对话统计</strong>
+										<span>{chat.metrics.totalRuns} 次执行</span>
+									</div>
+									<p class="mt-1 text-xs text-muted-foreground">
+										工具 {chat.metrics.totalToolCalls} 次 · 改动 {chat.metrics.changedFiles.length} 个文件{#if chat.metrics.totalTokens > 0}{' · '}{formatTokens(chat.metrics.totalTokens)} tokens{#if chat.metrics.cachedTokens > 0}（缓存 {formatTokens(chat.metrics.cachedTokens)}）{/if}{/if}
+									</p>
+									{#if chat.metrics.workers.length}
+										<ul class="mt-2 space-y-1 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+											{#each chat.metrics.workers as item (item.worker)}
+												<li class="flex items-center justify-between gap-2">
+													<span class="inline-flex min-w-0 items-center gap-1.5 text-foreground">
+														<i class="fusion-provider-dot" data-provider={item.worker}></i>
+														<span class="truncate">{workerLabels[item.worker] ?? item.worker}</span>
+													</span>
+													<span class="shrink-0">
+														{item.runs} 次{#if item.toolCalls > 0}{' · '}{item.toolCalls} 工具{/if}{#if item.fileCount > 0}{' · '}{item.fileCount} 文件{/if}{#if item.totalTokens > 0}{' · '}{formatTokens(item.totalTokens)}{/if}
+													</span>
+												</li>
+											{/each}
+										</ul>
+									{/if}
+								</section>
+							{/if}
 							{#each chat.models as model (model.id)}
 								{@const run = activityFor(model.id)}
 								<section class="fusion-node" aria-label={model.name + ' 执行活动'}>

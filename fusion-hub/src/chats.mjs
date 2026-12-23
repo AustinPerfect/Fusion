@@ -31,7 +31,7 @@ export class ChatError extends Error {
 	}
 }
 
-function chatSummary(conversation) {
+function chatSummary(conversation, match = null) {
 	const project = projectFor(conversation);
 	return {
 		id: conversation.id,
@@ -40,26 +40,77 @@ function chatSummary(conversation) {
 		source: conversation.imported?.source ?? null,
 		projectId: project?.id ?? null,
 		projectName: project?.name ?? null,
+		pinned: Boolean(conversation.pinned),
+		pinnedAt: conversation.pinnedAt ?? null,
 		trashAt: conversation.trashAt ?? null,
 		protected: protectedConversation(conversation),
+		...(match?.snippet ? { matchSnippet: match.snippet } : {}),
 	};
+}
+
+function snippetForMatch(raw, needle) {
+	const text = String(raw || '').replace(/\s+/g, ' ').trim();
+	if (!text) return '';
+	const idx = text.toLocaleLowerCase().indexOf(needle);
+	if (idx < 0) return '';
+	const start = Math.max(0, idx - 20);
+	const end = Math.min(text.length, idx + needle.length + 44);
+	return (start > 0 ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : '');
 }
 
 export function listChats(query, trash = false, projectId = undefined, limit = undefined) {
 	const search = query.trim().slice(0, 160).toLocaleLowerCase();
 	const config = linksForView();
 	const rows = store.state.conversations.map(visibleHistory);
-	const matching = new Set(rows
-		.filter((entry) => (visibleTitle(entry) || '').toLocaleLowerCase().includes(search))
-		.map((entry) => canonicalConversation(entry.id, config)));
+	const matches = new Map();
+	if (search) {
+		for (const entry of rows) {
+			const canonical = trash ? entry.id : canonicalConversation(entry.id, config);
+			const title = (visibleTitle(entry) || '').toLocaleLowerCase();
+			const projectName = (projectFor(entry)?.name || '').toLocaleLowerCase();
+			const room = store.state.chatRooms[entry.id];
+			const workspace = (room?.workspace || entry.imported?.workspace || '').toLocaleLowerCase();
+			if (title.includes(search) || projectName.includes(search) || workspace.includes(search)) {
+				matches.set(canonical, { rank: 2, snippet: '' });
+				continue;
+			}
+			if (matches.get(canonical)?.rank === 2) continue;
+			if (room?.notes && room.notes.toLocaleLowerCase().includes(search)) {
+				matches.set(canonical, { rank: 1, snippet: '笔记：' + snippetForMatch(room.notes, search) });
+				continue;
+			}
+			const list = store.state.conversationMessages[entry.id] ?? [];
+			for (let i = list.length - 1; i >= 0; i -= 1) {
+				const msg = list[i];
+				if (!msg?.content || ['status', 'delegation'].includes(msg.message_type)) continue;
+				const content = visibleConversationMessage(msg).content;
+				if (content.toLocaleLowerCase().includes(search)) {
+					matches.set(canonical, { rank: 1, snippet: snippetForMatch(content, search) });
+					break;
+				}
+			}
+		}
+	}
 	return rows
 		.filter((conversation) => conversation.id !== 'conv-codex-main' && Boolean(conversation.trashAt) === trash
 			&& !isBackgroundConversation(conversation)
 			&& (trash || canonicalConversation(conversation.id, config) === conversation.id)
-			&& (!search || matching.has(conversation.id) || (trash && conversation.title.toLocaleLowerCase().includes(search))))
-		.map(chatSummary)
+			&& (!search || matches.has(conversation.id)))
+		.map((conversation) => chatSummary(conversation, search ? matches.get(conversation.id) : null))
 		.filter((entry) => projectId === undefined || entry.projectId === projectId)
-		.sort((a, b) => (b.trashAt ?? b.updatedAt ?? '').localeCompare(a.trashAt ?? a.updatedAt ?? ''))
+		.sort((a, b) => {
+			if (search) {
+				const rankDiff = (matches.get(b.id)?.rank ?? 0) - (matches.get(a.id)?.rank ?? 0);
+				if (rankDiff !== 0) return rankDiff;
+			} else if (!trash) {
+				if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+				if (a.pinned && b.pinned) {
+					const pinDiff = (b.pinnedAt ?? '').localeCompare(a.pinnedAt ?? '');
+					if (pinDiff !== 0) return pinDiff;
+				}
+			}
+			return (b.trashAt ?? b.updatedAt ?? '').localeCompare(a.trashAt ?? a.updatedAt ?? '');
+		})
 		.slice(0, limit ?? (trash || search ? 100 : 28));
 }
 
@@ -331,9 +382,102 @@ function publicRun(attempt) {
 		title: d?.title,
 		activity: d?.currentActivity,
 		...(d && inProgress(d) && d.output ? { output: d.output.slice(-12_000) } : {}),
+		usage: d?.usage ?? attempt.recordedRun?.usage ?? null,
 		toolCalls: d?.toolCalls ?? 0,
 		files: d?.changedFiles ?? [],
 		steps: d?.steps?.filter((step) => step.kind === 'tool').slice(-4).map((step) => step.title) ?? [],
+	};
+}
+
+export function conversationMetrics(turns = [], relatedRuns = []) {
+	const seen = new Set();
+	const byWorker = new Map();
+	const allFiles = new Set();
+	let totalRuns = 0;
+	let totalToolCalls = 0;
+	let totalTokens = 0;
+	let inputTokens = 0;
+	let outputTokens = 0;
+	let cachedTokens = 0;
+
+	const record = ({ id, worker, model, toolCalls = 0, files = [], usage = null }) => {
+		if (id) {
+			if (seen.has(id)) return;
+			seen.add(id);
+		}
+		if (!worker) return;
+		totalRuns += 1;
+		const calls = Number(toolCalls) || 0;
+		totalToolCalls += calls;
+		const entry = byWorker.get(worker) ?? {
+			worker,
+			models: new Set(),
+			runs: 0,
+			toolCalls: 0,
+			files: new Set(),
+			inputTokens: 0,
+			outputTokens: 0,
+			cachedTokens: 0,
+			totalTokens: 0,
+		};
+		entry.runs += 1;
+		entry.toolCalls += calls;
+		if (model) entry.models.add(model);
+		for (const file of files || []) {
+			entry.files.add(file);
+			allFiles.add(file);
+		}
+		if (usage) {
+			const inp = Number(usage.input_tokens) || 0;
+			const out = Number(usage.output_tokens) || 0;
+			const cached = Number(usage.cached_read_tokens ?? usage.cache_read_tokens) || 0;
+			const tot = Number(usage.total_tokens) || (inp + out);
+			entry.inputTokens += inp;
+			entry.outputTokens += out;
+			entry.cachedTokens += cached;
+			entry.totalTokens += tot;
+			inputTokens += inp;
+			outputTokens += out;
+			cachedTokens += cached;
+			totalTokens += tot;
+		}
+		byWorker.set(worker, entry);
+	};
+
+	for (const run of relatedRuns) {
+		record({ id: run.id, worker: run.workerId, model: run.model, toolCalls: run.toolCalls, files: run.changedFiles, usage: run.usage });
+	}
+	for (const turn of turns) {
+		const rec = turn.recordedRun;
+		record({
+			id: turn.delegationId || ('turn:' + turn.id),
+			worker: turn.worker || rec?.worker,
+			model: turn.model || rec?.model,
+			toolCalls: rec?.toolCalls ?? 0,
+			files: rec?.files ?? [],
+			usage: rec?.usage ?? null,
+		});
+	}
+
+	return {
+		totalRuns,
+		totalToolCalls,
+		changedFiles: [...allFiles],
+		inputTokens,
+		outputTokens,
+		cachedTokens,
+		totalTokens,
+		workers: [...byWorker.values()].map((item) => ({
+			worker: item.worker,
+			models: [...item.models],
+			runs: item.runs,
+			toolCalls: item.toolCalls,
+			fileCount: item.files.size,
+			inputTokens: item.inputTokens,
+			outputTokens: item.outputTokens,
+			cachedTokens: item.cachedTokens,
+			totalTokens: item.totalTokens,
+		})),
 	};
 }
 
@@ -391,12 +535,13 @@ export function chatSnapshot(id, beforeId = Infinity, beforeSource = id, project
 	const project = id === 'new' ? getProject(projectId) : projectFor(conversation);
 	const choices = codexChoices();
 	return {
-		id, title: visibleTitle(conversation), trashAt: conversation.trashAt ?? null, protected: protectedConversation(conversation),
+		id, title: visibleTitle(conversation), pinned: Boolean(conversation.pinned), trashAt: conversation.trashAt ?? null, protected: protectedConversation(conversation),
 		projectId: project?.id ?? null, projectName: project?.name ?? null, nativeThreadId,
 		canonicalId: canonicalConversation(id, config), sources, grouped: config.enabled,
 		historySync: conversationHistoryStatus(id, config),
 		imported: source ? { source, label, archived, syncedAt, historyStatus } : null, workspace: room.workspace, lead: room.lead, notes: room.notes,
 		sharedContext: id === 'new' ? [] : scopedContextEntries(id),
+		metrics: id === 'new' ? conversationMetrics([], []) : conversationMetrics(turns, relatedRuns),
 		codexChoices: choices,
 		models: leaders.map((leader) => {
 			const cli = WORKER_DEFINITIONS.find((item) => item.id === leader.id)?.cli;
@@ -431,6 +576,7 @@ export function updateChat(id, body) {
 	}
 	const notes = body?.notes === undefined ? undefined : text(body.notes, '共享笔记', 8_000, true);
 	const title = body?.title === undefined ? undefined : text(body.title, '对话标题', 120, false);
+	const pinned = body?.pinned === undefined ? undefined : Boolean(body.pinned);
 	let workspace;
 	if (body?.workspace !== undefined) {
 		workspace = validateWorkspaceDir(body.workspace);
@@ -451,6 +597,10 @@ export function updateChat(id, body) {
 		conversation.title = title;
 		conversation.automaticTitle = false;
 	}
+	if (pinned !== undefined) {
+		conversation.pinned = pinned;
+		conversation.pinnedAt = pinned ? nowIso() : null;
+	}
 	if (workspace !== undefined && workspace !== room.workspace) {
 		room.workspace = workspace;
 		room.sessions = {};
@@ -459,6 +609,50 @@ export function updateChat(id, body) {
 	}
 	store.bumpRevision('conversations');
 	return chatSnapshot(id);
+}
+
+export function exportChatMarkdown(id) {
+	if (id === 'new') throw new ChatError(400, '请先发送消息后再导出对话。');
+	const { conversation: stored, room } = openRoom(id);
+	const conversation = visibleHistory(stored);
+	const config = linksForView();
+	const title = visibleTitle(conversation) || 'Fusion 对话';
+	const project = projectFor(conversation);
+	const scoped = scopedContextEntries(id);
+	const list = messagesBefore(id, Infinity, id, config)
+		.filter((message) => !['status', 'delegation'].includes(message.message_type));
+	const lines = [
+		`# ${title}`,
+		'',
+		`- 导出时间：${nowIso()}`,
+		`- 工作目录：\`${room.workspace}\``,
+		...(project?.name ? [`- 所属项目：${project.name}`] : []),
+		'',
+	];
+	if (room.notes?.trim()) {
+		lines.push('## 共享笔记', '', room.notes.trim(), '');
+	}
+	if (scoped.length) {
+		lines.push('## 本对话共享上下文', '');
+		for (const item of scoped) {
+			lines.push(`- **${item.title}**（\`${item.key}\`）：${item.value}`);
+		}
+		lines.push('');
+	}
+	lines.push('## 对话记录', '');
+	for (const message of list) {
+		const visible = visibleConversationMessage(message);
+		const author = message.sender_type === 'user'
+			? '你'
+			: [message.sender_name || message.sender_id, message.metadata?.model].filter(Boolean).join(' · ');
+		const stamp = message.created_at ? ` (${message.created_at})` : '';
+		lines.push(`### ${author}${stamp}`, '', visible.content || '（空消息）', '');
+		if (Array.isArray(message.metadata?.files) && message.metadata.files.length) {
+			lines.push(`> 涉及文件：${message.metadata.files.map((f) => `\`${f}\``).join('、')}`, '');
+		}
+	}
+	const safeName = title.replace(/[\\/:*?"<>|\r\n]+/g, '-').trim().slice(0, 60) || 'fusion-chat';
+	return { filename: `${safeName}.md`, markdown: lines.join('\n') };
 }
 
 export function forkChat(id) {

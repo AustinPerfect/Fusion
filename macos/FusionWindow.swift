@@ -2,10 +2,11 @@ import AppKit
 import WebKit
 
 @MainActor
-final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     private let startURL: URL
     private var window: NSWindow?
     private var webView: WKWebView?
+    private var activeDownloads: [WKDownload] = []
     private lazy var browser = FusionBrowser(workspaceURL: startURL)
     private lazy var panes = NSSegmentedControl(labels: ["工作台", "浏览器"], trackingMode: .selectOne,
                                                 target: self, action: #selector(selectPane))
@@ -168,7 +169,9 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             return
         }
         let local = url.scheme == startURL.scheme && url.host == startURL.host && url.port == startURL.port
-        if local && navigationAction.targetFrame != nil {
+        if local && navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+        } else if local && navigationAction.targetFrame != nil {
             decisionHandler(.allow)
         } else {
             decisionHandler(.cancel)
@@ -179,6 +182,55 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 browser.open(url)
             }
         }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        let disposition = (navigationResponse.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        if disposition.lowercased().contains("attachment") || !navigationResponse.canShowMIMEType {
+            decisionHandler(.download)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+        activeDownloads.append(download)
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+        activeDownloads.append(download)
+    }
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping (URL?) -> Void
+    ) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = suggestedFilename.isEmpty ? "fusion-chat.md" : suggestedFilename
+        panel.canCreateDirectories = true
+        if let window {
+            panel.beginSheetModal(for: window) { result in
+                completionHandler(result == .OK ? panel.url : nil)
+            }
+        } else {
+            completionHandler(panel.runModal() == .OK ? panel.url : nil)
+        }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        activeDownloads.removeAll { $0 === download }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        activeDownloads.removeAll { $0 === download }
     }
 
     func webView(

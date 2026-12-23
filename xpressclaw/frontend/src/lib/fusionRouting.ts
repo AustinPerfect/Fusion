@@ -17,11 +17,11 @@ export function supported(choice: Pick<Model, 'model' | 'effort'>, choices?: Cod
 }
 
 // Choose locally before sending. No prompt goes to a classifier or another provider for scoring.
-export function detectLead(models: Model[], current: string, text: string, hasImages: boolean,
-	routing: Routing, policy: RoutingPolicy = routingPolicy(defaults, undefined, routing), choices?: CodexChoice[] | null) {
+export function explainLead(models: Model[], current: string, text: string, hasImages: boolean,
+	routing: Routing, policy: RoutingPolicy = routingPolicy(defaults, undefined, routing), choices?: CodexChoice[] | null): { pick: Model | undefined; reason: string } {
 	const original = models.find(m => m.id === current);
 	if (current === 'codex-worker' && original?.model.startsWith('gpt-') &&
-		['ultra', 'persistent'].includes(original.effort ?? '')) return original;
+		['ultra', 'persistent'].includes(original.effort ?? '')) return { pick: original, reason: '' };
 	const codex = models.find(m => m.available && m.id === 'codex-worker');
 	const gpt = routing?.gpt !== 'empty' && codex && supported(codex, choices) ? codex : undefined;
 	const gemini = routing?.gemini === 'empty' ? undefined :
@@ -32,38 +32,81 @@ export function detectLead(models: Model[], current: string, text: string, hasIm
 	const canUseGemini = routing?.gemini === 'ok' || routing?.gemini === 'low' ? gemini : undefined;
 	const capable = gpt ?? gemini;
 	const onCodex = current === 'codex-worker';
-	if (hasImages && current === 'deepseek-v4-1-flash') return capable;
-	if (namedModel.test(prompt)) return undefined;
-	// A removed explicit model needs correction, not a silent cross-provider handoff.
-	if (onCodex && codex && !supported(codex, choices) && choices?.length) return undefined;
-	if (onCodex && choices?.length === 0) return gemini ?? (!tools ? ds : undefined);
-	if (!original?.available) return capable ?? (!tools ? ds : undefined);
-	if (current === 'codex-worker' && routing?.gpt === 'empty') return canUseGemini ?? (!tools ? ds : undefined);
-	if (current === 'antigravity' && original.model.startsWith('gemini-') && routing?.gemini === 'empty') {
-		return (routing.prefer === 'codex-worker' ? gpt : undefined) ?? (!tools ? ds : undefined);
+	if (hasImages && current === 'deepseek-v4-1-flash') {
+		return { pick: capable, reason: capable ? '含图片，已避开纯文字豆包 CLI' : '' };
 	}
-	if (current === 'deepseek-v4-1-flash' && tools) return capable;
-	if (!hasImages && !prompt) return undefined;
+	if (namedModel.test(prompt)) return { pick: undefined, reason: '' };
+	// A removed explicit model needs correction, not a silent cross-provider handoff.
+	if (onCodex && codex && !supported(codex, choices) && choices?.length) return { pick: undefined, reason: '' };
+	if (onCodex && choices?.length === 0) {
+		const pick = gemini ?? (!tools ? ds : undefined);
+		return { pick, reason: pick ? 'Codex 目录暂无可用模型，本轮切到可用节点' : '' };
+	}
+	if (!original?.available) {
+		const pick = capable ?? (!tools ? ds : undefined);
+		return { pick, reason: pick ? '原主控 CLI 未就绪，本轮切到可用节点' : '' };
+	}
+	if (current === 'codex-worker' && routing?.gpt === 'empty') {
+		const pick = canUseGemini ?? (!tools ? ds : undefined);
+		return { pick, reason: pick ? 'GPT 额度已耗尽，本轮切到可用节点' : '' };
+	}
+	if (current === 'antigravity' && original.model.startsWith('gemini-') && routing?.gemini === 'empty') {
+		const pick = (routing.prefer === 'codex-worker' ? gpt : undefined) ?? (!tools ? ds : undefined);
+		return { pick, reason: pick ? 'Gemini 额度已耗尽，本轮切到可用节点' : '' };
+	}
+	if (current === 'deepseek-v4-1-flash' && tools) {
+		return { pick: capable, reason: capable ? '涉及代码或工具任务，改用主力模型' : '' };
+	}
+	if (!hasImages && !prompt) return { pick: undefined, reason: '' };
 	const plainText = !hasImages && !tools && !complexTask.test(prompt);
 	const simple = plainText && textTask.test(prompt);
 	const basic = simple || (plainText && prompt.length <= 600 && simpleText.test(prompt));
-	if (!basic) return onCodex && policy.preserveCredits === 'all' ? canUseGemini : undefined;
+	if (!basic) {
+		const pick = onCodex && policy.preserveCredits === 'all' ? canUseGemini : undefined;
+		return { pick, reason: pick ? '已选尽量保留积分，本轮优先改用 Gemini' : '' };
+	}
 	const lightChoice = choices?.find(c => /^gpt-[\d.]+-luna$/.test(c.id)) ??
 		(gpt?.model.endsWith('-astra') ? choices?.find(c => /^gpt-[\d.]+-sol$/.test(c.id)) : undefined);
 	const lightGpt = gpt && lightChoice && !gpt.model.endsWith('-luna') && !['ultra', 'persistent'].includes(gpt.effort ?? '')
 		? { ...gpt, model: lightChoice.id, effort: lightChoice.efforts.includes('medium') ? 'medium' : lightChoice.defaultEffort }
 		: gpt?.model.endsWith('-luna') ? gpt : undefined;
 	const { mode, tight, relax } = policy;
-	if (onCodex && policy.preserveCredits !== 'off') return ds ?? canUseGemini ?? lightGpt;
+	if (onCodex && policy.preserveCredits !== 'off') {
+		const pick = ds ?? canUseGemini ?? lightGpt;
+		return {
+			pick,
+			reason: pick ? (pick.id === 'codex-worker' ? '优先保留积分，本轮改用轻量 GPT' : '优先保留积分，轻量文字自动分流') : '',
+		};
+	}
 	if (mode === 'custom') {
-		if (!simple) return undefined;
-		return { current: undefined, codex: lightGpt, gemini, deepseek: ds }[policy.light];
+		if (!simple) return { pick: undefined, reason: '' };
+		const pick = { current: undefined, codex: lightGpt, gemini, deepseek: ds }[policy.light];
+		return { pick, reason: pick ? '按自定义策略，轻量文字自动分流' : '' };
 	}
-	if (mode === 'native' || (onCodex && relax)) return undefined;
-	if (mode === 'performance') return onCodex && tight && simple ? ds : undefined;
-	if (mode === 'balanced') return simple ? ds : undefined;
+	if (mode === 'native' || (onCodex && relax)) return { pick: undefined, reason: '' };
+	if (mode === 'performance') {
+		const pick = onCodex && tight && simple ? ds : undefined;
+		return { pick, reason: pick ? '主控余量紧张，轻量文字自动分流' : '' };
+	}
+	if (mode === 'balanced') {
+		const pick = simple ? ds : undefined;
+		return { pick, reason: pick ? '轻量文字分流，节省主控额度' : '' };
+	}
 	if (mode === 'economy' || simple || (onCodex && tight)) {
-		return ds ?? (onCodex ? (tight && canUseGemini ? canUseGemini : lightGpt) : undefined);
+		const pick = ds ?? (onCodex ? (tight && canUseGemini ? canUseGemini : lightGpt) : undefined);
+		return {
+			pick,
+			reason: pick
+				? (pick.id === 'codex-worker'
+					? '轻量文字，本轮改用轻量 GPT'
+					: tight ? '主控余量紧张，本轮自动分流' : '轻量文字分流，节省主控额度')
+				: '',
+		};
 	}
-	return undefined;
+	return { pick: undefined, reason: '' };
+}
+
+export function detectLead(models: Model[], current: string, text: string, hasImages: boolean,
+	routing: Routing, policy: RoutingPolicy = routingPolicy(defaults, undefined, routing), choices?: CodexChoice[] | null) {
+	return explainLead(models, current, text, hasImages, routing, policy, choices).pick;
 }
