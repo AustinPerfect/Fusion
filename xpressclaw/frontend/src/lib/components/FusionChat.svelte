@@ -3,7 +3,7 @@
 	import { onMount, tick, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
-	import { Activity, ArrowUp, CalendarClock, ChevronDown, Cpu, FolderOpen, Frame, GitBranch, MoreHorizontal, PanelRight, RefreshCw, Square, Trash2, X } from '@lucide/svelte';
+	import { Activity, ArrowUp, CalendarClock, Check, ChevronDown, Copy, Cpu, FolderOpen, Frame, GitBranch, GitFork, MoreHorizontal, PanelRight, Pencil, Plus, RefreshCw, ShieldCheck, Square, Trash2, X } from '@lucide/svelte';
 	import type { ConversationMessage, ImageAttachmentUpload } from '$lib/api';
 	import { imageDataUrl } from '$lib/imageAttachments';
 	import { clearComposerDraft, loadComposerDraft, loadComposerTarget, saveComposerDraft, saveComposerTarget } from '$lib/composerDrafts';
@@ -37,6 +37,7 @@
 	type SyncEntry = { kind: string; detail: string; plugin?: string; files: string[] };
 	type Snapshot = {
 		title: string | null; workspace: string; lead: string; notes: string;
+		sharedContext?: { key: string; title: string; value: string }[];
 		protected: boolean; trashAt: string | null;
 		nativeThreadId?: string;
 		canonicalId?: string; sources?: string[]; grouped?: boolean; relatedRuns?: Run[];
@@ -72,6 +73,22 @@
 	let editingNotes = $state(false);
 	let notesDraft = $state('');
 	let savingNotes = $state(false);
+	let editingTitle = $state(false);
+	let titleDraft = $state('');
+	let savingTitle = $state(false);
+	let forking = $state(false);
+	let copiedKey = $state('');
+	let copyTimer: ReturnType<typeof setTimeout> | undefined;
+	let draftWorkspace = $state('');
+	let workspaceOpen = $state(false);
+	let workspaceDraft = $state('');
+	let savingWorkspace = $state(false);
+	let projects = $state<{ id: string; name: string; roots: string[] }[]>([]);
+	let addingContext = $state(false);
+	let contextTitle = $state('');
+	let contextValue = $state('');
+	let savingContext = $state(false);
+	let deletingContext = $state('');
 	let panel = $state<'activity' | 'models' | 'git' | 'notes' | null>(null);
 	let canvasOpen = $state(false);
 	let nativeOpen = $state(false);
@@ -159,7 +176,8 @@
 	let imageUnsupported = $derived(images.length > 0 && activeLead === 'deepseek-v4-1-flash');
 	let currentTurn = $derived(chat?.turns.findLast((turn) => active(turn.status)));
 	let roomTitle = $derived(chat?.title || (isNew ? '新对话' : '对话'));
-	let workspaceName = $derived(chat?.workspace.split('/').filter(Boolean).at(-1) || '本机工作区');
+	let effectiveWorkspace = $derived(isNew && draftWorkspace ? draftWorkspace : chat?.workspace || '');
+	let workspaceName = $derived(effectiveWorkspace.split('/').filter(Boolean).at(-1) || '本机工作区');
 	let messages = $derived.by(() => {
 		const latest = chat?.messages ?? [];
 		const current = new Set(latest.map(messageKey));
@@ -312,6 +330,7 @@
 			} catch { draftModels = {}; }
 		}
 		draftLead = loadComposerTarget(draftKey + '.lead');
+		if (isNew) draftWorkspace = loadComposerTarget(draftKey + '.workspace');
 		ready = true;
 		void load(true).then(() => {
 			if (isNew && (document.activeElement === document.body || document.activeElement?.getAttribute('href') === '/conversations/new')) composerInput?.focus();
@@ -323,7 +342,7 @@
 			if (!document.hidden && paneActive() && !selectingLead && !savingNotes && (currentTurn
 				|| chat?.liveCodex?.length || chat?.reviews.some((review) => active(review.status)) || chat?.relatedRuns?.some((run) => active(run.status)))) void load();
 		}, 1_650);
-		return () => { mounted = false; unsubscribe(); clearInterval(timer); lastRequest += 1; };
+		return () => { mounted = false; unsubscribe(); clearInterval(timer); clearTimeout(copyTimer); lastRequest += 1; };
 	});
 
 	$effect(() => {
@@ -354,12 +373,15 @@
 		} finally { selectingLead = false; }
 	}
 
-	async function send() {
-		const operation = 'turns';
+	async function send(operation: 'turns' | 'reviews' = 'turns') {
 		const content = draft.trim();
-		const selectedImages = images;
-		if (!chat || chat.trashAt || sending || readingImages || selectingLead
-			|| (!content && !selectedImages.length) || imageUnsupported || staleChoice || (isNew && currentTurn) || !matchingLead?.available) return;
+		const selectedImages = operation === 'turns' ? images : [];
+		if (!chat || chat.trashAt || sending || readingImages || selectingLead) return;
+		if (operation === 'reviews') {
+			if (!content || images.length) return;
+		} else {
+			if ((!content && !selectedImages.length) || imageUnsupported || staleChoice || (isNew && currentTurn) || !matchingLead?.available) return;
+		}
 		sending = true;
 		error = '';
 		if (pending?.content !== content || pending.operation !== operation || pending.images !== selectedImages) {
@@ -373,6 +395,7 @@
 				const response = await fetch('/api/fusion/chats', {
 					method: 'POST', headers: { 'Content-Type': 'application/json' },
 					body: JSON.stringify({ clientId: id, operation, prompt: content, images: selectedImages, lead: chat.lead, turnLead: activeLead, turnModel, projectId: draftProject,
+						...(draftWorkspace ? { workspace: draftWorkspace } : {}),
 						workerModels: Object.entries(draftModels)
 							.filter(([worker, value]) => worker !== 'codex-worker' || supported(value, chat?.codexChoices))
 							.map(([worker, value]) => ({ worker, ...value })) }),
@@ -387,13 +410,16 @@
 				if (draftLead) saveComposerTarget('fusion.chat.' + item.id + '.lead', draftLead);
 				saveComposerTarget(draftKey + '.lead', '');
 				saveComposerTarget(draftKey + '.models', '');
+				saveComposerTarget(draftKey + '.workspace', '');
 				await goto('/conversations/' + encodeURIComponent(item.id), { replaceState: true });
 				return;
 			}
-			await request(`/${operation}`, 'POST', { prompt: content, images: selectedImages, clientId: pending.clientId, turnLead: activeLead, turnModel });
+			await request(`/${operation}`, 'POST', operation === 'reviews'
+				? { prompt: content, clientId: pending.clientId }
+				: { prompt: content, images: selectedImages, clientId: pending.clientId, turnLead: activeLead, turnModel });
 			pending = null;
 			if (draft.trim() === content) draft = '';
-			if (images === selectedImages) images = [];
+			if (operation === 'turns' && images === selectedImages) images = [];
 			await load(true);
 		} catch (caught) {
 			error = (caught as Error).message;
@@ -456,6 +482,113 @@
 			editingNotes = false;
 		} catch (caught) { error = (caught as Error).message; }
 		finally { savingNotes = false; }
+	}
+
+	async function saveTitle() {
+		const next = titleDraft.trim();
+		if (savingTitle || !next) return;
+		savingTitle = true;
+		error = '';
+		lastRequest += 1;
+		try {
+			chat = await request<Snapshot>('', 'PATCH', { title: next });
+			editingTitle = false;
+		} catch (caught) { error = (caught as Error).message; }
+		finally { savingTitle = false; }
+	}
+
+	async function forkConversation() {
+		if (forking || isNew) return;
+		forking = true;
+		error = '';
+		try {
+			const item = await request<{ id: string }>('/fork', 'POST', {});
+			if (item?.id) await goto('/conversations/' + encodeURIComponent(item.id));
+		} catch (caught) { error = (caught as Error).message; }
+		finally { forking = false; }
+	}
+
+	async function copyMessage(key: string, content: string) {
+		try {
+			await navigator.clipboard.writeText(content);
+			copiedKey = key;
+			clearTimeout(copyTimer);
+			copyTimer = setTimeout(() => { if (copiedKey === key) copiedKey = ''; }, 1_500);
+		} catch {
+			error = '无法写入剪贴板。';
+		}
+	}
+
+	async function openWorkspacePicker() {
+		workspaceOpen = !workspaceOpen;
+		if (!workspaceOpen) return;
+		workspaceDraft = effectiveWorkspace;
+		try {
+			const res = await fetch('/api/fusion/projects', { cache: 'no-store' });
+			const data = await res.json();
+			if (res.ok && Array.isArray(data.projects)) {
+				projects = data.projects.filter((p: { roots?: string[] }) => Array.isArray(p.roots) && p.roots.length > 0);
+			}
+		} catch {}
+	}
+
+	async function applyWorkspace(dir: string) {
+		const next = dir.trim();
+		if (!next || savingWorkspace) return;
+		if (isNew) {
+			draftWorkspace = next;
+			saveComposerTarget(draftKey + '.workspace', next);
+			workspaceOpen = false;
+			error = '';
+			return;
+		}
+		savingWorkspace = true;
+		error = '';
+		lastRequest += 1;
+		try {
+			chat = await request<Snapshot>('', 'PATCH', { workspace: next });
+			workspaceOpen = false;
+		} catch (caught) { error = (caught as Error).message; }
+		finally { savingWorkspace = false; }
+	}
+
+	async function addScopedContext() {
+		const value = contextValue.trim();
+		if (!value || savingContext || isNew) return;
+		savingContext = true;
+		error = '';
+		try {
+			const res = await fetch('/api/fusion/context', {
+				method: 'POST', headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					key: 'ctx_' + Date.now().toString(36),
+					title: contextTitle.trim() || '本对话约束',
+					value,
+					author: 'user',
+					conversationId: chat?.canonicalId || conversationId,
+				}),
+			});
+			const data = await res.json();
+			if (!res.ok) throw new Error(data.error || '无法添加共享上下文。');
+			contextTitle = '';
+			contextValue = '';
+			addingContext = false;
+			await load();
+		} catch (caught) { error = (caught as Error).message; }
+		finally { savingContext = false; }
+	}
+
+	async function removeScopedContext(key: string) {
+		if (deletingContext || isNew) return;
+		deletingContext = key;
+		error = '';
+		try {
+			const scopeId = encodeURIComponent(chat?.canonicalId || conversationId);
+			const res = await fetch(`/api/fusion/context/${encodeURIComponent(key)}?conversationId=${scopeId}`, { method: 'DELETE' });
+			if (!res.ok) throw new Error('无法移除共享上下文条目。');
+			await load();
+		} catch (caught) { error = (caught as Error).message; }
+		finally { deletingContext = ''; }
 	}
 
 	function activityFor(worker: string): Run | undefined {
@@ -529,7 +662,16 @@
 <section class="fusion-chat" aria-label="Fusion 对话">
 	<header class="fusion-chat-toolbar">
 		<div class="fusion-chat-title">
-			<h1 title={roomTitle}>{roomTitle}</h1>
+			{#if editingTitle}
+				<form class="flex min-w-0 items-center gap-1.5" onsubmit={(event) => { event.preventDefault(); void saveTitle(); }}>
+					<input type="text" bind:value={titleDraft} maxlength="120" aria-label="对话标题"
+						class="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-0.5 text-sm font-semibold" />
+					<button type="submit" disabled={savingTitle || !titleDraft.trim()} class="text-xs text-primary underline">保存</button>
+					<button type="button" disabled={savingTitle} class="text-xs text-muted-foreground" onclick={() => (editingTitle = false)}>取消</button>
+				</form>
+			{:else}
+				<h1 title={roomTitle}>{roomTitle}</h1>
+			{/if}
 			{#if chat?.imported}
 				<p>{chat.imported.label}{#if chat.imported.syncedAt} <span>· 本机同步至 <time datetime={chat.imported.syncedAt}>{syncDate.format(new Date(chat.imported.syncedAt))}</time></span>{:else} <span>· 本机历史</span>{/if}{#if chat.messageCount !== undefined} <span>· {chat.messageCount} 条消息</span>{/if}</p>
 			{:else if conversationId === 'conv-codex-main'}
@@ -582,6 +724,12 @@
 									<button type="button" class="fusion-toolbar-button" disabled={openingNative || !!currentTurn}
 										onclick={() => { closeMenu(); void toggleNative(); }}><Cpu size={15}/>继续原生 Codex</button>
 								{/if}
+								<button type="button" class="fusion-toolbar-button" onclick={() => { closeMenu(); titleDraft = roomTitle; editingTitle = true; }}>
+									<Pencil size={15} />重命名对话
+								</button>
+								<button type="button" class="fusion-toolbar-button" disabled={forking} onclick={() => { closeMenu(); void forkConversation(); }}>
+									<GitFork size={15} />{forking ? '正在创建分支…' : '分支到新对话'}
+								</button>
 								{#if chat.imported || chat.sources?.length}
 									<button type="button" class="fusion-toolbar-button" aria-label="同步原对话" title="同步原对话" disabled={chat.historySync?.status === 'checking'} onclick={() => { closeMenu(); void load(false, true); }}><RefreshCw size={15} />同步原对话</button>
 								{/if}
@@ -673,12 +821,18 @@
 										<div class="prose-chat fusion-message-body">
 											{@html renderContent(message.content, { openLinksInNewWindow: true, omitImages: message.metadata?.imported === true })}
 										</div>
-									{/if}
-									{#if message.message_type === 'error' && typeof message.metadata?.turnId === 'string' && !archivedLog && !chat.trashAt}
-										<button type="button" class="fusion-message-meta text-primary hover:underline" disabled={retryingTurn === message.metadata.turnId}
-											onclick={() => void retryTurn(String(message.metadata?.turnId))}>
-											{retryingTurn === message.metadata.turnId ? '正在重试…' : '重试本轮'}
-										</button>
+										<div class="mt-1 flex items-center gap-3">
+											<button type="button" class="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+												aria-label="复制消息" onclick={() => void copyMessage(messageKey(message), message.content)}>
+												{#if copiedKey === messageKey(message)}<Check size={12} />已复制{:else}<Copy size={12} />复制{/if}
+											</button>
+											{#if message.message_type === 'error' && typeof message.metadata?.turnId === 'string' && !archivedLog && !chat.trashAt}
+												<button type="button" class="text-[11px] text-primary hover:underline" disabled={retryingTurn === message.metadata.turnId}
+													onclick={() => void retryTurn(String(message.metadata?.turnId))}>
+													{retryingTurn === message.metadata.turnId ? '正在重试…' : '重试本轮'}
+												</button>
+											{/if}
+										</div>
 									{/if}
 									<ImageAttachmentPreviews fusion message attachments={attachments.map((image, index) => ({
 										id: image.id + ':' + index, name: image.name, mimeType: image.mime_type, size: image.size_bytes, src: image.url,
@@ -752,6 +906,31 @@
 				{#if !chat.trashAt && !archivedLog}
 				<form class="fusion-composer-area" onsubmit={(event) => { event.preventDefault(); void send(); }}>
 					<div class="fusion-chat-inner">
+						{#if workspaceOpen}
+							<div class="mb-2 space-y-2 rounded-xl border border-border/80 bg-card px-3 py-2.5 text-xs" aria-label="切换工作目录">
+								<div class="flex items-center justify-between gap-2">
+									<strong class="font-medium text-foreground">切换本对话工作目录</strong>
+									<button type="button" class="text-muted-foreground hover:text-foreground" aria-label="关闭工作目录选择" onclick={() => (workspaceOpen = false)}><X size={13} /></button>
+								</div>
+								{#if projects.length}
+									<div class="flex flex-wrap gap-1.5">
+										{#each projects.slice(0, 10) as proj (proj.id)}
+											<button type="button" class="rounded-md border border-border px-2 py-0.5 text-[11px] hover:bg-accent"
+												class:border-primary={proj.roots[0] === effectiveWorkspace}
+												disabled={savingWorkspace} title={proj.roots[0]} onclick={() => void applyWorkspace(proj.roots[0])}>{proj.name}</button>
+										{/each}
+									</div>
+								{/if}
+								<div class="flex items-center gap-1.5">
+									<input type="text" bind:value={workspaceDraft} placeholder="/输入绝对路径" aria-label="自定义工作目录绝对路径"
+										class="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-1 text-xs"
+										onkeydown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void applyWorkspace(workspaceDraft); } }} />
+									<button type="button" disabled={savingWorkspace || !workspaceDraft.trim()}
+										class="rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground disabled:opacity-50"
+										onclick={() => void applyWorkspace(workspaceDraft)}>{savingWorkspace ? '应用中…' : '应用'}</button>
+								</div>
+							</div>
+						{/if}
 						{#if chat.queuedTurns?.length}
 							<div class="mb-2 space-y-1 rounded-xl border border-border/70 bg-muted/40 px-3 py-2 text-xs" aria-label="待发送队列">
 								{#each chat.queuedTurns as item, idx (item.id)}
@@ -794,6 +973,14 @@
 									</select>
 								</label>
 								<div class="fusion-spacer"></div>
+								{#if !images.length}
+									<button type="button" class="fusion-composer-token" aria-label="双模型核对"
+										title="由 Antigravity 与 DeepSeek 独立复核并由 Codex 汇总到本对话"
+										disabled={sending || readingImages || selectingLead || !draft.trim()}
+										onclick={() => void send('reviews')}>
+										<ShieldCheck size={13} /><span>双模型核对</span>
+									</button>
+								{/if}
 								<button type="button" class="fusion-composer-token fusion-model-token"
 									aria-label="模型设置" aria-expanded={panel === 'models'} aria-controls={panelId}
 									title={turnModel ? '本轮轻量文字使用 ' + turnModel.model + '，不改变对话默认模型' : matchingLead?.model || '模型设置'} onclick={(event) => openPanel('models', event.currentTarget)}>
@@ -820,7 +1007,11 @@
 							{#if imageUnsupported}<p class="px-3 pb-2 text-xs text-muted-foreground" role="status">发图片时请选 Codex 或 Antigravity。豆包 CLI 当前只接收文字。</p>{/if}
 						</div>
 						<div class="fusion-compose-foot">
-							<span title={chat.workspace}><FolderOpen size={12} />{workspaceName}</span>
+							<button type="button" class="inline-flex items-center gap-1 hover:text-foreground disabled:opacity-50"
+								title={'工作目录：' + effectiveWorkspace + '（点击切换）'}
+								disabled={!isNew && !!currentTurn} onclick={() => void openWorkspacePicker()}>
+								<FolderOpen size={12} />{workspaceName}
+							</button>
 							<FusionQuota bind:this={quota} lead={activeLead} targets={chat.models} disabled={selectingLead || sending}
 								{detecting} {resumeDetection} switchTo={(id) => void changeLead(id)} />
 							<kbd>Shift ↵ 换行</kbd>
@@ -882,9 +1073,10 @@
 							{#if isNew}<p class="fusion-message-meta">只对这条新对话生效，其他对话沿用各自的模型。</p>{/if}
 							<FusionModelSettings {conversationId} inline initial={draftModels} onSelection={chooseModel} disabled={sending || !!chat.trashAt || archivedLog} />
 						{:else if panel === 'git'}
-							<FusionCodexWorkspace cwd={chat.workspace} revision={currentTurn?.id ?? chat.turns.at(-1)?.finishedAt ?? ''} onDraft={addCheck}/>
+							<FusionCodexWorkspace cwd={effectiveWorkspace} revision={currentTurn?.id ?? chat.turns.at(-1)?.finishedAt ?? ''} onDraft={addCheck}/>
 						{:else}
 							<section class="space-y-3 pt-2">
+								<h3 class="text-xs font-semibold">共享笔记</h3>
 								{#if editingNotes}
 									<textarea bind:value={notesDraft} maxlength="8000" rows="5" aria-label="共享笔记" class="w-full rounded-md border border-border bg-background p-2 text-sm"></textarea>
 									<div class="flex justify-end gap-3 text-xs">
@@ -894,6 +1086,43 @@
 								{:else}
 									<p class="whitespace-pre-wrap break-words text-sm text-muted-foreground">{chat.notes || '暂无共享笔记。'}</p>
 									<button type="button" class="text-xs text-primary underline" onclick={() => { notesDraft = chat?.notes ?? ''; editingNotes = true; }}>编辑笔记</button>
+								{/if}
+							</section>
+							<section class="mt-5 space-y-2.5 border-t border-border pt-4">
+								<div class="flex items-center justify-between gap-2">
+									<h3 class="text-xs font-semibold">本对话共享上下文 ({chat.sharedContext?.length ?? 0})</h3>
+									<button type="button" class="inline-flex items-center gap-0.5 text-xs text-primary hover:underline"
+										onclick={() => (addingContext = !addingContext)}><Plus size={12} />{addingContext ? '收起' : '添加'}</button>
+								</div>
+								{#if addingContext}
+									<div class="space-y-2 rounded-md border border-border bg-muted/30 p-2">
+										<input type="text" bind:value={contextTitle} maxlength="80" placeholder="标题（如：接口规范）" aria-label="共享上下文标题"
+											class="w-full rounded border border-border bg-background px-2 py-1 text-xs" />
+										<textarea bind:value={contextValue} maxlength="4000" rows="3" placeholder="约束或关键结论，所有子模型可见" aria-label="共享上下文内容"
+											class="w-full rounded border border-border bg-background px-2 py-1 text-xs"></textarea>
+										<div class="flex justify-end gap-2 text-xs">
+											<button type="button" disabled={savingContext} onclick={() => (addingContext = false)}>取消</button>
+											<button type="button" disabled={savingContext || !contextValue.trim()} class="text-primary underline"
+												onclick={() => void addScopedContext()}>{savingContext ? '保存中…' : '保存'}</button>
+										</div>
+									</div>
+								{/if}
+								{#if chat.sharedContext?.length}
+									<ul class="space-y-2">
+										{#each chat.sharedContext as entry (entry.key)}
+											<li class="rounded-md border border-border bg-muted/20 p-2 text-xs">
+												<div class="flex items-start justify-between gap-2">
+													<strong class="font-medium text-foreground">{entry.title}</strong>
+													<button type="button" class="shrink-0 text-muted-foreground hover:text-destructive"
+														aria-label={'移除共享上下文 ' + entry.title} disabled={deletingContext === entry.key}
+														onclick={() => void removeScopedContext(entry.key)}><X size={13} /></button>
+												</div>
+												<p class="mt-1 whitespace-pre-wrap break-words text-muted-foreground">{entry.value}</p>
+											</li>
+										{/each}
+									</ul>
+								{:else if !addingContext}
+									<p class="text-xs text-muted-foreground">暂无本对话专属黑板条目。模型调用 <code>fusion_shared_context</code> 或手动添加后会显示在这里。</p>
 								{/if}
 							</section>
 						{/if}

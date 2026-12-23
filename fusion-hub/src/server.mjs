@@ -20,7 +20,7 @@ import { generateFusionModelCatalog, listAvailablePrimaryModels, watchCodexModel
 import { handleCodexProxyRequest } from './codex-proxy.mjs';
 import { createReview, followUpReview, getReview, listReviews, ReviewError } from './reviews.mjs';
 import { listPrompts } from './prompt-library.mjs';
-import { nativeConversationWork, cancelChatTurn, cancelQueuedTurn, retryChatTurn, chatModelSettings, chatSnapshot, createChat, listChats, sendChatMessage, setChatTrash, startChatReview, updateChat, ChatError } from './chats.mjs';
+import { nativeConversationWork, cancelChatTurn, cancelQueuedTurn, retryChatTurn, forkChat, chatModelSettings, chatSnapshot, createChat, listChats, sendChatMessage, setChatTrash, startChatReview, updateChat, ChatError } from './chats.mjs';
 
 import { isBackgroundConversation, isImportedChat, listHistory, refreshConversationHistory, startCodexMirror, startHistoryImport, startProviderMirrors } from './history-import.mjs';
 import { ConversationLinkError, canonicalConversation, initializeConversationLinks, linkSettings, linksForView, updateConversationLinks } from './conversation-links.mjs';
@@ -694,7 +694,7 @@ const server = http.createServer(async (req, res) => {
 			return sendJson(res, 405, { error: '画布接口不支持此请求。' });
 		}
 
-		const chatMatch = pathname.match(/^\/api\/fusion\/chats\/([^/]+)(?:\/(turns|reviews|queue)(?:\/([^/]+)(?:\/(cancel|retry))?)?)?$/);
+		const chatMatch = pathname.match(/^\/api\/fusion\/chats\/([^/]+)(?:\/(turns|reviews|queue|fork)(?:\/([^/]+)(?:\/(cancel|retry))?)?)?$/);
 		if (chatMatch) {
 			const id = decodeURIComponent(chatMatch[1]);
 			const [, , operation, itemId, action] = chatMatch;
@@ -724,6 +724,7 @@ const server = http.createServer(async (req, res) => {
 				return sendJson(res, 200, updateChat(id, body));
 			}
 			if (!operation && method === 'DELETE') return sendJson(res, 200, setChatTrash(id, true));
+			if (method === 'POST' && operation === 'fork' && !itemId) return sendJson(res, 201, forkChat(id));
 			if (method === 'DELETE' && operation === 'queue' && itemId && !action) return sendJson(res, 200, cancelQueuedTurn(id, decodeURIComponent(itemId)));
 			if (method === 'POST' && operation === 'turns' && itemId && action === 'cancel') return sendJson(res, 200, cancelChatTurn(id, decodeURIComponent(itemId)));
 			if (method === 'POST' && operation === 'turns' && itemId && action === 'retry') return sendJson(res, 202, retryChatTurn(id, decodeURIComponent(itemId)));
@@ -923,13 +924,15 @@ const server = http.createServer(async (req, res) => {
 		if (pathname === '/api/fusion/context' && method === 'POST') {
 			const body = await readJsonBody(req);
 			const origin = dispatchOrigin(req);
+			const scopeId = origin.conversationId || body.conversationId || null;
 			const entry = store.upsertSharedContext({
 				key: body.key,
 				title: body.title,
 				value: body.value,
 				author: origin.assignedBy || body.author || 'user',
-				conversationId: origin.conversationId || body.conversationId || null,
+				conversationId: scopeId,
 			});
+			if (scopeId) store.bumpRevision('conversations');
 			return sendJson(res, 200, entry);
 		}
 		const ctxDeleteMatch = pathname.match(/^\/api\/fusion\/context\/([^/]+)$/);
@@ -937,6 +940,7 @@ const server = http.createServer(async (req, res) => {
 			const origin = dispatchOrigin(req);
 			const scopeId = origin.conversationId ?? (url.searchParams.get('conversationId') || undefined);
 			const ok = store.deleteSharedContext(decodeURIComponent(ctxDeleteMatch[1]), scopeId);
+			if (ok && scopeId) store.bumpRevision('conversations');
 			return sendJson(res, ok ? 200 : 404, { deleted: ok });
 		}
 

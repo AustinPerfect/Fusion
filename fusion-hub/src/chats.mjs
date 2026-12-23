@@ -1,5 +1,7 @@
 import { leadInstructions, recoveredReports } from './conversation-work.mjs';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { store, nowIso, uid, WORKER_DEFINITIONS } from './state.mjs';
 import { cancelDelegation, dispatchToWorker, waitForDelegation } from './workers.mjs';
 import { createReview } from './reviews.mjs';
@@ -99,7 +101,17 @@ export function createChat(body) {
 	const { room } = openRoom(id, true);
 	room.lead = lead;
 	if (Object.keys(preferences).length) room.modelSettings = preferences;
-	if (requested?.roots[0] && fs.existsSync(requested.roots[0])) room.workspace = requested.roots[0];
+	if (body.workspace !== undefined && body.workspace !== null && String(body.workspace).trim()) {
+		try { room.workspace = validateWorkspaceDir(body.workspace); }
+		catch (error) {
+			store.state.conversations.pop();
+			delete store.state.chatRooms[id];
+			project.conversation_count -= 1;
+			throw error;
+		}
+	} else if (requested?.roots[0] && fs.existsSync(requested.roots[0])) {
+		room.workspace = requested.roots[0];
+	}
 	try {
 		const run = operation === 'turns' ? sendChatMessage : startChatReview;
 		run(id, { prompt, clientId, images: body.images, turnLead: body.turnLead, turnModel: body.turnModel });
@@ -187,6 +199,17 @@ function text(value, label, max, optional = false) {
 		throw new ChatError(400, `${label}${optional ? '' : '不能为空，'}最多 ${max} 个字符。`);
 	}
 	return value.trim();
+}
+
+function validateWorkspaceDir(value) {
+	if (typeof value !== 'string' || !path.isAbsolute(value.trim())) {
+		throw new ChatError(400, '请填写有效的工作目录绝对路径。');
+	}
+	try {
+		const canonical = fs.realpathSync(value.trim());
+		if (fs.statSync(canonical).isDirectory()) return canonical;
+	} catch {}
+	throw new ChatError(400, '指定的工作目录不存在或无法访问。');
 }
 
 function messagePrompt(body, operation = 'turns') {
@@ -373,6 +396,7 @@ export function chatSnapshot(id, beforeId = Infinity, beforeSource = id, project
 		canonicalId: canonicalConversation(id, config), sources, grouped: config.enabled,
 		historySync: conversationHistoryStatus(id, config),
 		imported: source ? { source, label, archived, syncedAt, historyStatus } : null, workspace: room.workspace, lead: room.lead, notes: room.notes,
+		sharedContext: id === 'new' ? [] : scopedContextEntries(id),
 		codexChoices: choices,
 		models: leaders.map((leader) => {
 			const cli = WORKER_DEFINITIONS.find((item) => item.id === leader.id)?.cli;
@@ -398,7 +422,7 @@ export async function chatModelSettings(id) {
 }
 
 export function updateChat(id, body) {
-	const { room } = openRoom(id, true);
+	const { conversation, room } = openRoom(id, true);
 	const lead = body?.lead;
 	let modelChange;
 	if (body?.workerModel !== undefined) {
@@ -406,6 +430,14 @@ export function updateChat(id, body) {
 		catch (error) { throw new ChatError(400, error.message); }
 	}
 	const notes = body?.notes === undefined ? undefined : text(body.notes, '共享笔记', 8_000, true);
+	const title = body?.title === undefined ? undefined : text(body.title, '对话标题', 120, false);
+	let workspace;
+	if (body?.workspace !== undefined) {
+		workspace = validateWorkspaceDir(body.workspace);
+		if (workspace !== room.workspace && room.turns.some(inProgress)) {
+			throw new ChatError(409, '当前有轮次在运行，请结束后再切换工作目录。');
+		}
+	}
 	if (lead !== undefined && !leaders.some((leader) => leader.id === lead)) throw new ChatError(400, '请选择有效的主控模型。');
 	if (lead !== undefined) room.lead = lead;
 	if (modelChange) {
@@ -415,8 +447,74 @@ export function updateChat(id, body) {
 		if (worker === 'codex-worker') delete room.temporaryCodex;
 	}
 	if (notes !== undefined) room.notes = notes;
+	if (title !== undefined) {
+		conversation.title = title;
+		conversation.automaticTitle = false;
+	}
+	if (workspace !== undefined && workspace !== room.workspace) {
+		room.workspace = workspace;
+		room.sessions = {};
+		room.workerSessions = {};
+		room.sessionNotes = {};
+	}
 	store.bumpRevision('conversations');
 	return chatSnapshot(id);
+}
+
+export function forkChat(id) {
+	if (id === 'new' || id === 'conv-codex-main') throw new ChatError(400, '此对话不支持派生分支。');
+	const { conversation: sourceConv, room: sourceRoom } = openRoom(id);
+	if (sourceConv.trashAt) throw new ChatError(409, '请先恢复这条对话再派生分支。');
+	const newId = 'chat-' + crypto.randomUUID();
+	const date = nowIso();
+	const baseTitle = (visibleTitle(sourceConv) || '新对话').trim();
+	const suffix = '（分支）';
+	const title = baseTitle.endsWith(suffix) ? baseTitle : Array.from(baseTitle).slice(0, 108).join('') + suffix;
+	const project = store.state.projects.find((item) => item.id === sourceConv.project_id) ?? store.state.projects[0];
+	const forked = {
+		id: newId,
+		project_id: sourceConv.project_id ?? project.id,
+		title,
+		icon: null,
+		created_at: date,
+		updated_at: date,
+		last_message_at: date,
+		participants: [],
+		automaticTitle: false,
+		branchedFrom: id,
+	};
+	store.state.conversations.push(forked);
+	if (project) project.conversation_count += 1;
+	const { room: newRoom } = openRoom(newId, true);
+	newRoom.lead = sourceRoom.lead;
+	newRoom.workspace = sourceRoom.workspace;
+	newRoom.notes = sourceRoom.notes || '';
+	if (sourceRoom.modelSettings) {
+		newRoom.modelSettings = JSON.parse(JSON.stringify(sourceRoom.modelSettings));
+	}
+	const prior = history(sourceRoom).slice(-40);
+	store.state.conversationMessages[newId] = prior.map((msg, idx) => ({
+		id: idx + 1,
+		conversation_id: newId,
+		sender_type: msg.sender_type,
+		sender_id: msg.sender_id,
+		sender_name: msg.sender_name,
+		content: visibleConversationMessage(msg).content,
+		message_type: msg.message_type,
+		linked_task_id: null,
+		created_at: msg.created_at || date,
+		metadata: {
+			branchedFrom: id,
+			...(msg.metadata?.model ? { model: msg.metadata.model } : {}),
+			...(msg.metadata?.files?.length ? { files: msg.metadata.files } : {}),
+			...(msg.metadata?.images?.length ? { images: msg.metadata.images } : {}),
+		},
+	}));
+	for (const entry of scopedContextEntries(id)) {
+		store.upsertSharedContext({ key: entry.key, title: entry.title, value: entry.value, author: 'branch', conversationId: newId });
+	}
+	store.bumpRevision('conversations', 'projects');
+	return chatSummary(forked);
 }
 
 // Confirm the preview against the live directory before creating a message or starting work.

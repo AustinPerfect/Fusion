@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, tick, type Snippet } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import {
 		Activity, Archive, CalendarClock, ChevronDown, Cpu, FolderOpen, ListTodo, MessageSquare, Monitor, Moon,
@@ -123,9 +124,16 @@
 
 	function shortcuts(event: KeyboardEvent) {
 		if (!(event.metaKey || event.ctrlKey) || event.altKey || event.isComposing) return;
-		if (event.key.toLowerCase() === 'k') {
+		const key = event.key.toLowerCase();
+		if (key === 'k' && !event.shiftKey) {
 			event.preventDefault();
 			void focusSearch();
+		} else if (key === 'o' && event.shiftKey) {
+			event.preventDefault();
+			void goto(draftHref).then(() => newChat());
+		} else if (event.key === '\\' && !event.shiftKey) {
+			event.preventDefault();
+			sidebar = !sidebar;
 		}
 	}
 

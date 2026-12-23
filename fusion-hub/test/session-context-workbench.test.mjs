@@ -8,7 +8,7 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fusion-test-'));
 process.env.FUSION_DATA_DIR = tempDir;
 
 const { store } = await import('../src/state.mjs');
-const { buildTurnPrompt, cancelQueuedTurn, chatSnapshot, sendChatMessage } = await import('../src/chats.mjs');
+const { buildTurnPrompt, cancelQueuedTurn, chatSnapshot, forkChat, sendChatMessage, updateChat } = await import('../src/chats.mjs');
 const { isBackgroundPrompt } = await import('../src/history-identity.mjs');
 const { buildLeadToolPrompt, rememberScopedWorkerSession, resolveScopedWorkerSession, selectAutoPermissionOption } = await import('../src/workers.mjs');
 const { syncWorkbenchTurnPolicy, workbenchTurnPolicy } = await import('../src/codex-native.mjs');
@@ -251,4 +251,70 @@ test('state store persists compact JSON asynchronously without pretty-print bloa
 	const parsed = JSON.parse(raw);
 	assert.equal(parsed.version, 1);
 	assert.equal(parsed.routingPreferences.credits, 'follow');
+});
+
+test('updateChat renames titles, switches validated workspaces and resets stale sessions', () => {
+	const convId = 'chat-meta-edit';
+	const dirA = fs.mkdtempSync(path.join(tempDir, 'ws-a-'));
+	const dirB = fs.mkdtempSync(path.join(tempDir, 'ws-b-'));
+	store.state.conversations.push({
+		id: convId, project_id: store.state.projects[0].id, title: '旧标题', automaticTitle: true,
+		created_at: '2026-12-23T01:00:00.000Z', updated_at: '2026-12-23T01:00:00.000Z', participants: [],
+	});
+	store.state.chatRooms[convId] = {
+		id: convId, lead: 'codex-worker', workspace: dirA, notes: '保留笔记',
+		turns: [], sessions: { 'codex-worker': 'old-thread' }, workerSessions: { antigravity: { id: 'old-ag', model: 'gemini-4-neon-high' } },
+	};
+
+	const renamed = updateChat(convId, { title: '发布前检查' });
+	assert.equal(renamed.title, '发布前检查');
+	assert.equal(store.state.conversations.find((c) => c.id === convId).automaticTitle, false);
+	assert.equal(store.state.chatRooms[convId].sessions['codex-worker'], 'old-thread');
+
+	const switched = updateChat(convId, { workspace: dirB });
+	assert.equal(switched.workspace, fs.realpathSync(dirB));
+	assert.deepEqual(store.state.chatRooms[convId].sessions, {});
+	assert.deepEqual(store.state.chatRooms[convId].workerSessions, {});
+
+	assert.throws(() => updateChat(convId, { workspace: 'relative/path' }), /绝对路径/);
+	assert.throws(() => updateChat(convId, { workspace: path.join(tempDir, 'missing-dir') }), /不存在/);
+});
+
+test('forkChat copies notes, history and scoped sharedContext into an isolated branch conversation', () => {
+	const parentId = 'chat-fork-src';
+	const dir = fs.mkdtempSync(path.join(tempDir, 'ws-fork-'));
+	store.state.conversations.push({
+		id: parentId, project_id: store.state.projects[0].id, title: '主线开发',
+		created_at: '2026-12-23T01:00:00.000Z', updated_at: '2026-12-23T01:00:00.000Z', participants: [],
+	});
+	store.state.chatRooms[parentId] = {
+		id: parentId, lead: 'antigravity', workspace: dir, notes: '不要改动数据库 schema',
+		modelSettings: { antigravity: { model: 'gemini-4-neon-high', effort: 'high' } },
+		turns: [{ id: 't1', worker: 'antigravity', status: 'completed' }],
+		sessions: { antigravity: 'parent-ag-session' },
+	};
+	store.state.conversationMessages[parentId] = [
+		{ id: 1, conversation_id: parentId, sender_type: 'user', sender_id: 'user', sender_name: '你', content: '先看方案 A', message_type: 'message', created_at: '2026-12-23T01:01:00.000Z', metadata: { turnId: 't1' } },
+		{ id: 2, conversation_id: parentId, sender_type: 'agent', sender_id: 'antigravity', sender_name: 'Antigravity', content: '方案 A 结论', message_type: 'response', created_at: '2026-12-23T01:02:00.000Z', metadata: { turnId: 't1', model: 'gemini-4-neon-high' } },
+	];
+	store.upsertSharedContext({ key: 'api-rule', title: '接口约束', value: '保持兼容 v1', author: 'codex-worker', conversationId: parentId });
+	store.upsertSharedContext({ key: 'other-rule', title: '其他对话约束', value: '不应混入', author: 'codex-worker', conversationId: 'chat-unrelated' });
+
+	const parentSnap = chatSnapshot(parentId);
+	assert.deepEqual(parentSnap.sharedContext.map((item) => item.key), ['api-rule']);
+
+	const summary = forkChat(parentId);
+	assert.match(summary.id, /^chat-/);
+	assert.equal(summary.title, '主线开发（分支）');
+
+	const branchSnap = chatSnapshot(summary.id);
+	assert.equal(branchSnap.workspace, dir);
+	assert.equal(branchSnap.lead, 'antigravity');
+	assert.equal(branchSnap.notes, '不要改动数据库 schema');
+	assert.equal(branchSnap.messages.length, 2);
+	assert.equal(branchSnap.messages[1].content, '方案 A 结论');
+	assert.deepEqual(branchSnap.sharedContext.map((item) => item.key), ['api-rule']);
+	assert.deepEqual(store.state.chatRooms[summary.id].sessions, {});
+	assert.throws(() => forkChat('new'), /不支持派生分支/);
+	assert.throws(() => forkChat('conv-codex-main'), /不支持派生分支/);
 });

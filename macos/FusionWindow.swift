@@ -94,12 +94,25 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         selectPane()
     }
 
+    @objc private func newConversation() {
+        showWorkspace()
+        if let target = URL(string: "/conversations/new", relativeTo: startURL) {
+            webView?.load(URLRequest(url: target))
+        }
+    }
+
     private func installMenu() {
         let main = NSMenu()
         let appItem = NSMenuItem()
         main.addItem(appItem)
         appItem.submenu = NSMenu(title: "Fusion")
         appItem.submenu?.addItem(withTitle: "退出 Fusion", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        let fileItem = NSMenuItem()
+        main.addItem(fileItem)
+        let file = NSMenu(title: "文件")
+        fileItem.submenu = file
+        file.addItem(withTitle: "新建对话", action: #selector(newConversation), keyEquivalent: "n").target = self
 
         let editItem = NSMenuItem()
         main.addItem(editItem)
@@ -208,6 +221,24 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         alert.addButton(withTitle: "继续")
         alert.addButton(withTitle: "取消")
         completionHandler(alert.runModal() == .alertFirstButtonReturn)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = prompt
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = defaultText ?? ""
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        completionHandler(alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil)
     }
 }
 
