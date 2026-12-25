@@ -457,6 +457,38 @@ const server = http.createServer(async (req, res) => {
 			});
 		}
 
+		if (pathname === '/api/fusion/dev-servers' && method === 'GET') {
+			const net = await import('node:net');
+			const candidates = [
+				{ port: 5173, label: 'Vite' },
+				{ port: 5174, label: 'Vite' },
+				{ port: 3000, label: 'Next / Node' },
+				{ port: 3001, label: 'Dev' },
+				{ port: 4173, label: 'Vite Preview' },
+				{ port: 4321, label: 'Astro' },
+				{ port: 8000, label: 'Python / FastAPI' },
+				{ port: 8080, label: 'HTTP Dev' },
+				{ port: 8888, label: 'Dev' },
+			];
+			const probe = ({ port, label }) => new Promise((resolve) => {
+				const socket = new net.Socket();
+				let done = false;
+				const finish = (open) => {
+					if (done) return;
+					done = true;
+					socket.destroy();
+					resolve(open ? { port, label, url: `http://localhost:${port}` } : null);
+				};
+				socket.setTimeout(180);
+				socket.once('connect', () => finish(true));
+				socket.once('timeout', () => finish(false));
+				socket.once('error', () => finish(false));
+				socket.connect(port, '127.0.0.1');
+			});
+			const found = (await Promise.all(candidates.map(probe))).filter(Boolean);
+			return sendJson(res, 200, { servers: found });
+		}
+
 		if (pathname === '/api/ui/revisions') {
 			return sendJson(res, 200, store.state.revisions);
 		}

@@ -126,43 +126,46 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         webView?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('fusion:command-palette'));")
     }
 
+    private var isEnglish: Bool = !(Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? true)
+
     private func installMenu() {
+        let en = isEnglish
         let main = NSMenu()
         let appItem = NSMenuItem()
         main.addItem(appItem)
         appItem.submenu = NSMenu(title: "Fusion")
-        appItem.submenu?.addItem(withTitle: "退出 Fusion", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu?.addItem(withTitle: en ? "Quit Fusion" : "退出 Fusion", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         let fileItem = NSMenuItem()
         main.addItem(fileItem)
-        let file = NSMenu(title: "文件")
+        let file = NSMenu(title: en ? "File" : "文件")
         fileItem.submenu = file
-        file.addItem(withTitle: "新建对话", action: #selector(newConversation), keyEquivalent: "n").target = self
+        file.addItem(withTitle: en ? "New Chat" : "新建对话", action: #selector(newConversation), keyEquivalent: "n").target = self
 
         let editItem = NSMenuItem()
         main.addItem(editItem)
-        let edit = NSMenu(title: "编辑")
+        let edit = NSMenu(title: en ? "Edit" : "编辑")
         editItem.submenu = edit
         for (label, selector, key) in [
-            ("撤销", "undo:", "z"), ("剪切", "cut:", "x"), ("复制", "copy:", "c"),
-            ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")
+            (en ? "Undo" : "撤销", "undo:", "z"), (en ? "Cut" : "剪切", "cut:", "x"), (en ? "Copy" : "复制", "copy:", "c"),
+            (en ? "Paste" : "粘贴", "paste:", "v"), (en ? "Select All" : "全选", "selectAll:", "a")
         ] {
             edit.addItem(withTitle: label, action: NSSelectorFromString(selector), keyEquivalent: key)
         }
 
         let viewItem = NSMenuItem()
         main.addItem(viewItem)
-        let view = NSMenu(title: "查看")
+        let view = NSMenu(title: en ? "View" : "查看")
         viewItem.submenu = view
-        view.addItem(withTitle: "命令面板", action: #selector(openCommandPalette), keyEquivalent: "p").target = self
+        view.addItem(withTitle: en ? "Command Palette" : "命令面板", action: #selector(openCommandPalette), keyEquivalent: "p").target = self
         view.addItem(.separator())
-        view.addItem(withTitle: "返回", action: #selector(goBack), keyEquivalent: "[").target = self
-        view.addItem(withTitle: "前进", action: #selector(goForward), keyEquivalent: "]").target = self
-        view.addItem(withTitle: "刷新", action: #selector(reload), keyEquivalent: "r").target = self
+        view.addItem(withTitle: en ? "Back" : "返回", action: #selector(goBack), keyEquivalent: "[").target = self
+        view.addItem(withTitle: en ? "Forward" : "前进", action: #selector(goForward), keyEquivalent: "]").target = self
+        view.addItem(withTitle: en ? "Reload" : "刷新", action: #selector(reload), keyEquivalent: "r").target = self
         view.addItem(.separator())
-        view.addItem(withTitle: "返回工作台", action: #selector(showWorkspace), keyEquivalent: "1").target = self
-        view.addItem(withTitle: "打开内置浏览器", action: #selector(showBrowser), keyEquivalent: "l").target = self
-        view.addItem(withTitle: "用系统浏览器打开", action: #selector(openInBrowser), keyEquivalent: "").target = self
+        view.addItem(withTitle: en ? "Workspace" : "返回工作台", action: #selector(showWorkspace), keyEquivalent: "1").target = self
+        view.addItem(withTitle: en ? "Built-in Browser" : "打开内置浏览器", action: #selector(showBrowser), keyEquivalent: "l").target = self
+        view.addItem(withTitle: en ? "Open in System Browser" : "用系统浏览器打开", action: #selector(openInBrowser), keyEquivalent: "").target = self
         NSApp.mainMenu = main
     }
 
@@ -187,6 +190,12 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             }
             if let hex = payload["background"] as? String, let color = Self.color(fromHex: hex) {
                 window?.backgroundColor = color
+            }
+        case "locale":
+            let nextEn = (payload["locale"] as? String) == "en"
+            if nextEn != isEnglish {
+                isEnglish = nextEn
+                installMenu()
             }
         case "openBrowser":
             if let raw = payload["url"] as? String, let url = URL(string: raw) {

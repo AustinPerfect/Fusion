@@ -3,6 +3,7 @@
 	import { Gauge, RefreshCw, X } from '@lucide/svelte';
 	import { planNames, modes, descriptions, lightOptions, creditOptions, type Preferences } from '$lib/fusionPolicy';
 	import { usageStore as usage } from '$lib/stores/usage.svelte';
+	import { i18n, t } from '$lib/i18n.svelte';
 
 	let { sidebar = false, showSwitch = true, lead, targets = [], disabled = false, switchTo, detecting, resumeDetection }: {
 		sidebar?: boolean;
@@ -40,8 +41,8 @@
 	let warn = $derived(level === 'empty' || level === 'low');
 	let accounts = $derived(usage.accounts.filter(a => ['codex', 'antigravity'].includes(a.provider)));
 	let next = $derived(targets.find(t => t.id === route?.prefer && t.id !== lead && t.available && (t.id !== 'antigravity' || isGemini)));
-	const dayTime = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-	const decimals = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
+	let dayTime = $derived(new Intl.DateTimeFormat(i18n.locale === 'en' ? 'en-US' : 'zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
+	let decimals = $derived(new Intl.NumberFormat(i18n.locale === 'en' ? 'en-US' : 'zh-CN', { maximumFractionDigits: 2 }));
 	const timestamp = (iso: string) => dayTime.format(new Date(iso));
 	const percent = (n: number) => n > 0 && n < 0.1 ? '<0.1%' : n > 99.9 && n < 100 ? '>99.9%' : Number(n.toFixed(1)) + '%';
 
@@ -54,37 +55,37 @@
 
 {#if sidebar}
 	<button type="button" class="fusion-nav-item quota-nav" aria-haspopup="dialog" onclick={open}>
-		<Gauge size={16} strokeWidth={1.75}/>额度与积分
+		<Gauge size={16} strokeWidth={1.75}/>{t('额度与积分', 'Quota & Credits')}
 	</button>
 {:else}
 	<div class="quota-actions">
-		<button type="button" class="quota-link" aria-haspopup="dialog" aria-label="查看额度与积分" title="额度与积分" onclick={open}>
-			<Gauge size={14} />额度与积分
+		<button type="button" class="quota-link" aria-haspopup="dialog" aria-label={t('查看额度与积分', 'View quota and credits')} title={t('额度与积分', 'Quota & Credits')} onclick={open}>
+			<Gauge size={14} />{t('额度与积分', 'Quota & Credits')}
 		</button>
-		{#if showSwitch}{@render detectionSwitch('智能检测')}{/if}
+		{#if showSwitch}{@render detectionSwitch(t('智能检测', 'Smart Routing'))}{/if}
 	</div>
 {/if}
 
 {#snippet detectionSwitch(label: string)}
 	<button type="button" class="detect-toggle" role="switch" aria-label={label}
 		aria-checked={enabled} disabled={disabled} onclick={toggleDetection}>
-		智能检测<i></i>
+		{t('智能检测', 'Smart Routing')}<i></i>
 	</button>
 {/snippet}
 
-<dialog bind:this={dialog} aria-label="额度与积分">
+<dialog bind:this={dialog} aria-label={t('额度与积分', 'Quota & Credits')}>
 	<header>
-		<h2>额度与积分</h2>
-		<button type="button" class="icon" disabled={usage.refreshing} aria-label="刷新额度" title="刷新额度" onclick={() => void usage.refresh(true)}>
+		<h2>{t('额度与积分', 'Quota & Credits')}</h2>
+		<button type="button" class="icon" disabled={usage.refreshing} aria-label={t('刷新额度', 'Refresh quota')} title={t('刷新额度', 'Refresh quota')} onclick={() => void usage.refresh(true)}>
 			<RefreshCw size={15} class={usage.refreshing ? 'animate-spin' : ''} />
 		</button>
-		<button type="button" class="icon" aria-label="关闭额度窗口" onclick={() => dialog.close()}><X size={18} /></button>
+		<button type="button" class="icon" aria-label={t('关闭额度窗口', 'Close dialog')} onclick={() => dialog.close()}><X size={18} /></button>
 	</header>
 	<div class="body">
 		<div class="scheduler">
 			<div class="detection-row">
-				<h3>模型调度</h3>
-				{@render detectionSwitch('智能检测开关')}
+				<h3>{t('模型调度', 'Model Routing')}</h3>
+				{@render detectionSwitch(t('智能检测开关', 'Smart routing toggle'))}
 			</div>
 			<div class="choices">
 				<label>ChatGPT 套餐

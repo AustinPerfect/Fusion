@@ -17,15 +17,19 @@
 
 <script lang="ts">
 	import { BookOpen, ChevronRight, FilePenLine, Globe, Plug, SquareTerminal, Wrench } from '@lucide/svelte';
+	import { t } from '$lib/i18n.svelte';
 
 	let { model, task = '', headlineText = '', activities = [], proxy = [], files = [], href = '', live = false, duration = '' }:
 		{ model: string; task?: string; headlineText?: string; activities?: ActivityRow[]; proxy?: ActivityRow[]; files?: string[]; href?: string; live?: boolean; duration?: string } = $props();
 
-	const types = {
-		file_write: { label: '修改文件', icon: FilePenLine }, file_read: { label: '读取文件', icon: BookOpen },
-		command: { label: '运行命令', icon: SquareTerminal }, plugin: { label: '调用插件', icon: Plug },
-		web: { label: '搜索网页', icon: Globe }, tool: { label: '使用工具', icon: Wrench },
-	};
+	const types = $derived({
+		file_write: { label: t('修改文件', 'edited files'), icon: FilePenLine },
+		file_read: { label: t('读取文件', 'read files'), icon: BookOpen },
+		command: { label: t('运行命令', 'ran commands'), icon: SquareTerminal },
+		plugin: { label: t('调用插件', 'used plugins'), icon: Plug },
+		web: { label: t('搜索网页', 'searched web'), icon: Globe },
+		tool: { label: t('使用工具', 'used tools'), icon: Wrench },
+	});
 	const category = (row: ActivityRow) => (Object.keys(types) as (keyof typeof types)[]).find(k => row.categories?.includes(k)) || 'tool';
 	const filename = (path: string) => path.split(/[\\/]/).at(-1) || path;
 	const failed = (row: ActivityRow) => ['failed','error','declined','cancelled'].includes(row.status || '');
@@ -44,9 +48,10 @@
 	const headline = $derived.by(() => {
 		if (headlineText) return headlineText;
 		const labels = [...new Set(entries.map(row => types[category(row)].label))];
-		if (files.length && !labels.includes('修改文件')) labels.push('修改文件');
-		const prefix = live && entries.some(working) ? '正在' : entries.some(failed) ? '' : '已';
-		return prefix + labels.join('、');
+		const writeLabel = types.file_write.label;
+		if (files.length && !labels.includes(writeLabel)) labels.push(writeLabel);
+		const prefix = live && entries.some(working) ? t('正在', 'Running · ') : entries.some(failed) ? '' : t('已', '');
+		return prefix + labels.join(t('、', ', '));
 	});
 	function summary(row: ActivityRow) {
 		if (row.note) return row.note;

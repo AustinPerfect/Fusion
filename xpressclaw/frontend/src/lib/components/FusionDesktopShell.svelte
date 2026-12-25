@@ -7,6 +7,7 @@
 		PanelLeft, Pencil, Pin, PinOff, Plus, Puzzle, Search, Settings2, Terminal, Trash2, Waypoints, X,
 	} from '@lucide/svelte';
 	import { isNativeMacOSApp, postNativeWindowMessage } from '$lib/theme';
+	import { t } from '$lib/i18n.svelte';
 	import { subscribeLiveUpdates } from '$lib/liveUpdates';
 	import '$lib/fusion-desktop.css';
 	import FusionQuota from './FusionQuota.svelte';
@@ -33,18 +34,18 @@
 
 	let { children }: { children: Snippet } = $props();
 
-	const workspaceLinks = [
-		{ href: '/projects', label: '项目', icon: FolderOpen },
-		{ href: '/plugins', label: '插件', icon: Puzzle },
-		{ href: '/schedules', label: '定时任务', icon: CalendarClock },
-		{ href: '/workflows', label: '工作流', icon: Waypoints },
-		{ href: '/history', label: '对话历史', icon: Archive },
-		{ href: '/dashboard', label: '控制面板', icon: Activity },
-		{ href: '/models', label: '扩展模型', icon: Cpu },
-		{ href: '/workbench', label: 'Codex 工作台', icon: Terminal },
-		{ href: '/tasks', label: '任务记录', icon: ListTodo },
-		{ href: '/history?view=trash', label: '已移除', icon: Archive },
-	];
+	const workspaceLinks = $derived([
+		{ href: '/projects', label: t('项目', 'Projects'), icon: FolderOpen },
+		{ href: '/plugins', label: t('插件', 'Plugins'), icon: Puzzle },
+		{ href: '/schedules', label: t('定时任务', 'Schedules'), icon: CalendarClock },
+		{ href: '/workflows', label: t('工作流', 'Workflows'), icon: Waypoints },
+		{ href: '/history', label: t('对话历史', 'History'), icon: Archive },
+		{ href: '/dashboard', label: t('控制面板', 'Dashboard'), icon: Activity },
+		{ href: '/models', label: t('扩展模型', 'ACP Models'), icon: Cpu },
+		{ href: '/workbench', label: t('Codex 工作台', 'Codex Workbench'), icon: Terminal },
+		{ href: '/tasks', label: t('任务记录', 'Task Logs'), icon: ListTodo },
+		{ href: '/history?view=trash', label: t('已移除', 'Trash'), icon: Archive },
+	]);
 
 	const sourceNames: Record<string, string> = {
 		codex: 'Codex',
@@ -82,11 +83,11 @@
 		}
 		const pinned = sessions.filter((row) => row.pinned);
 		const categorized = new Map<string, { id: string; name: string; entries: Session[] }>();
-		if (pinned.length) categorized.set('__pinned__', { id: '__pinned__', name: '已置顶', entries: pinned });
+		if (pinned.length) categorized.set('__pinned__', { id: '__pinned__', name: t('已置顶', 'Pinned'), entries: pinned });
 		for (const row of sessions) {
 			if (row.pinned) continue;
 			const id = row.projectId || 'unassigned';
-			const group = categorized.get(id) ?? { id, name: row.projectName || '未归类', entries: [] };
+			const group = categorized.get(id) ?? { id, name: row.projectName || t('未归类', 'Uncategorized'), entries: [] };
 			group.entries.push(row);
 			categorized.set(id, group);
 		}
@@ -115,7 +116,7 @@
 		if (!iso) return '';
 		const diffSec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
 		if (Number.isNaN(diffSec)) return '';
-		if (diffSec < 60) return '刚刚';
+		if (diffSec < 60) return t('刚刚', 'now');
 		if (diffSec < 3600) return Math.floor(diffSec / 60) + 'm';
 		if (diffSec < 86400) return Math.floor(diffSec / 3600) + 'h';
 		if (diffSec < 86400 * 30) return Math.floor(diffSec / 86400) + 'd';
@@ -356,15 +357,15 @@
 				<a class="fusion-new" href={draftHref} aria-current={activePath === draftHref ? 'page' : undefined}
 					onclick={(e) => { e.preventDefault(); void newChat(); }} oncontextmenu={suppressWebLinkMenu}>
 					<Plus size={15} strokeWidth={2} />
-					<span>新建对话</span>
+					<span>{t('新建对话', 'New Chat')}</span>
 					<kbd>⌘⇧O</kbd>
 				</a>
 
 				<div class="fusion-search">
 					<Search size={13.5} strokeWidth={1.9} />
-					<input type="search" bind:this={searchInput} bind:value={query} oninput={search} aria-label="搜索会话" placeholder="搜索标题、项目或消息" />
+					<input type="search" bind:this={searchInput} bind:value={query} oninput={search} aria-label={t('搜索会话', 'Search threads')} placeholder={t('搜索标题、项目或消息', 'Search titles, projects, or messages')} />
 					{#if query}
-						<button type="button" class="fusion-clear" aria-label="清除搜索" onclick={() => { query = ''; search(); searchInput?.focus(); }}>
+						<button type="button" class="fusion-clear" aria-label={t('清除搜索', 'Clear search')} onclick={() => { query = ''; search(); searchInput?.focus(); }}>
 							<X size={13} />
 						</button>
 					{:else}
@@ -375,10 +376,10 @@
 
 			<div class="fusion-sessions">
 				<div class="fusion-sessions-head">
-					<h2>{query.trim() ? '搜索结果' : '线程'}</h2>
+					<h2>{query.trim() ? t('搜索结果', 'Results') : t('线程', 'Threads')}</h2>
 				</div>
 				{#if !sessions.length}
-					<p class="fusion-nav-note">{loading ? '正在读取…' : !connected ? '暂时无法读取会话' : query.trim() ? '没有找到匹配的会话' : '暂无会话'}</p>
+					<p class="fusion-nav-note">{loading ? t('正在读取…', 'Loading…') : !connected ? t('暂时无法读取会话', 'Cannot reach local Hub') : query.trim() ? t('没有找到匹配的会话', 'No matching threads') : t('暂无会话', 'No threads yet')}</p>
 				{/if}
 				<nav class="fusion-session-list" aria-label="会话列表">
 					{#each groups as group (group.id)}
@@ -444,13 +445,13 @@
 									</div>
 									<span class="fusion-session-meta">
 										{#if running}
-											<span class="fusion-session-files">运行中</span>
+											<span class="fusion-session-files">{t('运行中', 'Running')}</span>
 										{:else if entry.changedFileCount && entry.changedFileCount > 0}
-											<span class="fusion-session-files" title={'改动 ' + entry.changedFileCount + ' 个文件'}>{entry.changedFileCount}f</span>
+											<span class="fusion-session-files" title={t('改动 ' + entry.changedFileCount + ' 个文件', entry.changedFileCount + ' files changed')}>{entry.changedFileCount}f</span>
 										{:else if !entry.matchSnippet}
 											{relativeTime(entry.updatedAt)}
 										{/if}
-										{#if entry.pinned}<Pin size={11} class="shrink-0 opacity-70" aria-label="已置顶" />{/if}
+										{#if entry.pinned}<Pin size={11} class="shrink-0 opacity-70" aria-label={t('已置顶', 'Pinned')} />{/if}
 									</span>
 								</a>
 							{/each}
@@ -471,10 +472,10 @@
 				<details>
 					<summary class="fusion-nav-item">
 						<Layers size={14.5} strokeWidth={1.8} />
-						<span>工作区与工具</span>
+						<span>{t('工作区与工具', 'Workspace & Tools')}</span>
 						<ChevronDown size={13} class="ml-auto opacity-65" />
 					</summary>
-					<nav class="fusion-tool-links" aria-label="工作区工具">
+					<nav class="fusion-tool-links" aria-label={t('工作区工具', 'Workspace tools')}>
 						{#each workspaceLinks as link (link.href)}
 							<a class="fusion-nav-item" href={link.href} aria-current={activeSection === link.href ? 'page' : undefined} onclick={navigate} oncontextmenu={suppressWebLinkMenu}>
 								<link.icon size={13.5} strokeWidth={1.8} />
@@ -487,12 +488,12 @@
 				<FusionQuota bind:this={quotaRef} sidebar />
 
 				<div class="fusion-connection">
-					<span class="fusion-connection-status" title={connected ? '本机已连接' : '正在连接本机'}>
-						<i class:online={connected}></i>{connected ? release || '本机已连接' : '连接中'}
+					<span class="fusion-connection-status" title={connected ? t('本机已连接', 'Connected locally') : t('正在连接本机', 'Connecting…')}>
+						<i class:online={connected}></i>{connected ? release || t('本机已连接', 'Connected') : t('连接中', 'Connecting')}
 					</span>
 					<div class="fusion-footer-actions">
 						<FusionThemePicker />
-						<a class="fusion-icon-button" href="/settings" aria-label="设置" title="设置" onclick={navigate} oncontextmenu={suppressWebLinkMenu}>
+						<a class="fusion-icon-button" href="/settings" aria-label={t('设置', 'Settings')} title={t('设置', 'Settings')} onclick={navigate} oncontextmenu={suppressWebLinkMenu}>
 							<Settings2 size={14.5} strokeWidth={1.8} />
 						</a>
 					</div>
@@ -504,19 +505,19 @@
 	{#if contextMenu}
 		{@const target = contextMenu.session}
 		<div class="fusion-context-backdrop" role="presentation" onclick={closeSessionMenu} oncontextmenu={(e) => { e.preventDefault(); closeSessionMenu(); }}></div>
-		<div class="fusion-context-menu" role="menu" aria-label="会话操作" style="left: {contextMenu.x}px; top: {contextMenu.y}px;">
+		<div class="fusion-context-menu" role="menu" aria-label={t('会话操作', 'Thread actions')} style="left: {contextMenu.x}px; top: {contextMenu.y}px;">
 			<button type="button" class="fusion-context-item" role="menuitem" onclick={() => void togglePinSession(target)}>
-				{#if target.pinned}<PinOff size={14} /><span>取消置顶</span>{:else}<Pin size={14} /><span>置顶对话</span>{/if}
+				{#if target.pinned}<PinOff size={14} /><span>{t('取消置顶', 'Unpin')}</span>{:else}<Pin size={14} /><span>{t('置顶对话', 'Pin Thread')}</span>{/if}
 			</button>
 			<button type="button" class="fusion-context-item" role="menuitem" onclick={() => void renameSession(target)}>
-				<Pencil size={14} /><span>重命名</span>
+				<Pencil size={14} /><span>{t('重命名', 'Rename')}</span>
 			</button>
 			<a class="fusion-context-item" role="menuitem" href={'/api/fusion/chats/' + encodeURIComponent(target.id) + '/export'} download onclick={closeSessionMenu}>
-				<Download size={14} /><span>导出 Markdown</span>
+				<Download size={14} /><span>{t('导出 Markdown', 'Export Markdown')}</span>
 			</a>
 			<div class="fusion-context-sep" role="separator"></div>
 			<button type="button" class="fusion-context-item danger" role="menuitem" onclick={() => void removeSession(target)}>
-				<Trash2 size={14} /><span>移除对话</span>
+				<Trash2 size={14} /><span>{t('移除对话', 'Move to Trash')}</span>
 			</button>
 		</div>
 	{/if}

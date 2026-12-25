@@ -21,7 +21,7 @@ English · [简体中文](README.zh-CN.md)
 <br />
 
 <p align="center">
-  <img src="docs/images/hero-dark.png" alt="Fusion multi-model collaboration workspace showing Codex, Gemini 4 Neon, and DeepSeek V4.1 Flash working together in one thread" width="100%" />
+  <img src="docs/images/hero-dark-en.png" alt="Fusion multi-model collaboration workspace showing Codex, Gemini 4 Neon, and DeepSeek V4.1 Flash working together in one thread" width="100%" />
 </p>
 
 ---
@@ -54,17 +54,20 @@ If you already pay for **ChatGPT / Codex**, **Google Antigravity (Gemini)**, **C
 - Automatically shifts lightweight text tasks (translation, proofreading, summaries) to **DeepSeek** or lighter GPT tiers when your Plus/Pro window runs low, explains *why* inline right above the composer, and lets you override with one click.
 - Respects **Codex native Ultra & Persistent reasoning modes** (keeps native multi-agent behavior intact without interfering).
 
-### 3. Native macOS Desktop Experience & 5 Built-in Themes
-- Single-layer transparent macOS titlebar (`.fullSizeContentView`), `⌘P` Command Palette, native sidebar right-click menu (Pin / Rename / Export Markdown / Trash), built-in preview split pane, and **5 curated Light/Dark themes**: *Codex Native*, *Claude Warm Paper*, *Linear Geek*, *Sage Pine*, and *Nord Frost*.
+### 3. Native macOS Experience, Bilingual UI, Real `⌘P` Command Palette & Live Preview Browser
+- **Full English & Simplified Chinese UI** (`Auto` system detection + instant switch in the bottom-left switcher, `⌘P`, and native macOS menu bar).
+- **Actionable `⌘P` Command Palette**: Switch lead model, toggle Smart Routing, open Diff / Preview / Details, pin/fork/sync/export threads, switch language & themes, and run live full-text search across conversations.
+- **Built-in Preview Browser**: Auto-detects running local dev servers (`5173`, `3000`, `8080`, etc.), offers Back/Forward history, Desktop/Tablet/Mobile viewports, 1-click **"Send URL to Chat"**, and native `WKWebView` escalation for external sites.
+- Single-layer transparent macOS titlebar (`.fullSizeContentView`), native sidebar right-click menu, and **5 curated Light/Dark themes**: *Codex Native*, *Claude Warm Paper*, *Linear Geek*, *Sage Pine*, and *Nord Frost*.
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/images/hero-light.png" alt="Fusion Claude Warm Paper light theme welcome screen" />
+      <img src="docs/images/hero-light-en.png" alt="Fusion Claude Warm Paper light theme welcome screen in English" />
       <p align="center"><sub><b>Claude Warm Paper (Light)</b> — Editorial welcome cockpit & unified vector brand</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/theme-linear-dark.png" alt="Fusion Linear Geek dark theme welcome screen" />
+      <img src="docs/images/theme-linear-dark-en.png" alt="Fusion Linear Geek dark theme welcome screen in English" />
       <p align="center"><sub><b>Linear Geek (Dark)</b> — High-contrast engineering cockpit & ⌘P command palette</sub></p>
     </td>
   </tr>
@@ -176,7 +179,7 @@ codex mcp add fusion-hub -- "$(command -v node)" "$PWD/fusion-hub/src/mcp-server
 
 `Earth` → **`Mars`** → `Jupiter` → `Saturn`
 
-Latest release: **[Mars 0.9.2](https://github.com/AustinPerfect/Fusion/releases/tag/mars-0.9.2)** · [View Changelog & All Releases](https://github.com/AustinPerfect/Fusion/releases)
+Latest release: **[Mars 0.9.3](https://github.com/AustinPerfect/Fusion/releases/tag/mars-0.9.3)** · [View Changelog & All Releases](https://github.com/AustinPerfect/Fusion/releases)
 
 Related project: [Antigravity Computer Use](https://github.com/AustinPerfect/antigravity-computer-use) · [Multi-Model Orchestration Protocol](AGENTS.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 

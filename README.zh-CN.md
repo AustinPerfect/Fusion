@@ -56,9 +56,11 @@
 - 在「额度与积分 → 模型调度」核对 ChatGPT 套餐并打开「智能检测」：平时自动把翻译、润色、批量整理分流给 DeepSeek，复杂架构与调试留在主控；触发换模时在输入框单行说明原因，并支持一键「沿用原主控」。
 - **尊重原生推理档位**：Codex 选择 Ultra 或持续档时，自动保留原生推理与原生多 Agent 行为，不强行改模。
 
-### 3. 单层融合 macOS 原生窗口 + 5 套内置主题
-- 原生 `.fullSizeContentView` 透明单层标题栏、`⌘P` 命令面板、侧栏会话原生右键菜单（置顶 / 重命名 / 导出 Markdown / 移除）、升级自动平滑切换新版 Hub。
-- 内置 **5 套浅色 / 深色 / 跟随系统主题**：*Codex 原生*、*Claude 暖纸*、*Linear 极客*、*青瓷松绿*、*北欧冰蓝*。
+### 3. 单层融合 macOS 原生窗口、中英双语、增强命令面板与内置预览浏览器
+- **完整中英双语界面**：默认跟随系统语言，支持在左下角切换器、`⌘P` 命令面板中实时无缝切换，原生 macOS 菜单栏同步更新。
+- **真正可用的 `⌘P` 命令面板**：直接切换主控模型、开关智能检测、打开 Diff / 预览 / 对话详情、置顶 / 分支 / 同步 / 导出 Markdown，并支持实时全文检索所有历史对话。
+- **Codex 风格内置预览浏览器**：自动探测本机运行中的开发服务器（`5173` / `3000` / `8080` 等），支持前进/后退历史、桌面/平板/手机视口切换、一键**「引用到对话」**，外部站点支持一键切到原生 `WKWebView` 浏览器。
+- 原生 `.fullSizeContentView` 透明单层标题栏、侧栏右键菜单、升级自动平滑切换新版 Hub，内置 **5 套浅色 / 深色 / 跟随系统主题**：*Codex 原生*、*Claude 暖纸*、*Linear 极客*、*青瓷松绿*、*北欧冰蓝*。
 
 <table>
   <tr>
@@ -179,7 +181,7 @@ codex mcp add fusion-hub -- "$(command -v node)" "$PWD/fusion-hub/src/mcp-server
 
 Earth → **Mars** → Jupiter → Saturn
 
-当前最新版本：**[Mars 0.9.2](https://github.com/AustinPerfect/Fusion/releases/tag/mars-0.9.2)** · [查看全部发布记录](https://github.com/AustinPerfect/Fusion/releases)
+当前最新版本：**[Mars 0.9.3](https://github.com/AustinPerfect/Fusion/releases/tag/mars-0.9.3)** · [查看全部发布记录](https://github.com/AustinPerfect/Fusion/releases)
 
 [模型分工协议](AGENTS.md) · [Antigravity Computer Use](https://github.com/AustinPerfect/antigravity-computer-use) · [贡献指南](CONTRIBUTING.md) · [安全问题报告](SECURITY.md)
 

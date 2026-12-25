@@ -12,6 +12,7 @@
 		type ThemePreference,
 		type ThemeStyleId,
 	} from '$lib/theme';
+	import { i18n, t, type LocalePreference } from '$lib/i18n.svelte';
 
 	let {
 		inline = false,
@@ -51,12 +52,24 @@
 		return unsubscribe;
 	});
 
+	const themeEn: Record<string, { name: string; tagline: string }> = {
+		codex: { name: 'Codex Native', tagline: 'Clean Apple desktop neutrality' },
+		claude: { name: 'Claude Warm Paper', tagline: 'Warm editorial parchment' },
+		linear: { name: 'Linear Geek', tagline: 'High-density engineering focus' },
+		sage: { name: 'Sage Pine', tagline: 'Calm botanical pine & slate' },
+		nord: { name: 'Nord Frost', tagline: 'Low-glare arctic comfort' },
+	};
 	const activeMeta = $derived(THEME_STYLES.find((item) => item.id === style) ?? THEME_STYLES[0]);
-	const modeChoices: { id: ThemePreference; label: string; icon: typeof Monitor }[] = [
-		{ id: 'light', label: '浅色', icon: Sun },
-		{ id: 'dark', label: '深色', icon: Moon },
-		{ id: 'system', label: '跟随系统', icon: Monitor },
-	];
+	const modeChoices = $derived<{ id: ThemePreference; label: string; icon: typeof Monitor }[]>([
+		{ id: 'light', label: t('浅色', 'Light'), icon: Sun },
+		{ id: 'dark', label: t('深色', 'Dark'), icon: Moon },
+		{ id: 'system', label: t('跟随系统', 'System'), icon: Monitor },
+	]);
+	const localeChoices = $derived<{ id: LocalePreference; label: string }[]>([
+		{ id: 'zh', label: '中文' },
+		{ id: 'en', label: 'English' },
+		{ id: 'system', label: t('跟随系统', 'Auto') },
+	]);
 
 	function pickMode(next: ThemePreference) {
 		preference = next;
@@ -91,9 +104,30 @@
 {#snippet paletteBody()}
 	<div class="ftp-section">
 		<div class="ftp-heading">
-			<span>外观模式</span>
+			<span>{t('语言 / Language', 'Language')}</span>
 		</div>
-		<div class="ftp-mode-group" role="radiogroup" aria-label="外观模式">
+		<div class="ftp-mode-group" role="radiogroup" aria-label={t('界面语言', 'Interface language')}>
+			{#each localeChoices as loc (loc.id)}
+				<button
+					type="button"
+					class="ftp-mode-btn"
+					class:active={i18n.preference === loc.id}
+					role="radio"
+					aria-checked={i18n.preference === loc.id}
+					data-fusion-locale-option={loc.id}
+					onclick={() => { i18n.setPreference(loc.id); onSelect?.(); }}
+				>
+					<span>{loc.label}</span>
+				</button>
+			{/each}
+		</div>
+	</div>
+
+	<div class="ftp-section">
+		<div class="ftp-heading">
+			<span>{t('外观模式', 'Appearance')}</span>
+		</div>
+		<div class="ftp-mode-group" role="radiogroup" aria-label={t('外观模式', 'Appearance')}>
 			{#each modeChoices as mode (mode.id)}
 				<button
 					type="button"
@@ -113,10 +147,10 @@
 
 	<div class="ftp-section">
 		<div class="ftp-heading">
-			<span>主题风格</span>
-			<small>{activeMeta.name}</small>
+			<span>{t('主题风格', 'Theme')}</span>
+			<small>{t(activeMeta.name, themeEn[activeMeta.id]?.name || activeMeta.name)}</small>
 		</div>
-		<div class="ftp-style-grid" role="radiogroup" aria-label="界面主题风格">
+		<div class="ftp-style-grid" role="radiogroup" aria-label={t('界面主题风格', 'Theme style')}>
 			{#each THEME_STYLES as preset (preset.id)}
 				{@const colors = darkPreview ? preset.swatches.dark : preset.swatches.light}
 				<button
@@ -133,8 +167,8 @@
 						<span class="ftp-preview-accent" style:background={colors[2]}></span>
 					</span>
 					<span class="ftp-style-copy">
-						<strong>{preset.name}</strong>
-						<small>{preset.tagline}</small>
+						<strong>{t(preset.name, themeEn[preset.id]?.name || preset.name)}</strong>
+						<small>{t(preset.tagline, themeEn[preset.id]?.tagline || preset.tagline)}</small>
 					</span>
 					{#if style === preset.id}
 						<span class="ftp-check" aria-hidden="true"><Check size={13} strokeWidth={2.4} /></span>
