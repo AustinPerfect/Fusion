@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { nowIso, store, uid, WORKER_DEFINITIONS } from './state.mjs';
 import { getWorkspaceGitSummary } from './system.mjs';
 import { activityTitle, describeActivity, isToolItem, itemActivity, mergeInventory, upsertActivity } from './activities.mjs';
@@ -15,6 +16,7 @@ import { buildPromptOffer } from './prompt-library.mjs';
 import { rememberBackgroundSession } from './history-import.mjs';
 import { attachmentFile } from './attachments.mjs';
 import { AcpConnection } from './xpressclaw-acp.mjs';
+import { antigravityProjects, localRoot } from './project-sources.mjs';
 
 const activeProcesses = new Map(); // delegationId -> ChildProcess
 const activeSteerHandlers = new Map(); // delegationId -> async (prompt, images) => boolean
@@ -965,6 +967,9 @@ async function runAntigravityAcp(run, prompt, images, resumeSessionId, env, gitB
 	} finally {
 		client.close();
 	}
+	if (appDataDir === 'antigravity' && sessionId) {
+		promoteAntigravitySessionForDesktop(sessionId, run.workspace);
+	}
 	if (errorMessage && !startedPrompt && fallbackToCli && run.status !== 'cancelled') {
 		run.syncToAntigravityDesktop = false;
 		run.ephemeralContinuation = true;
@@ -1218,6 +1223,170 @@ async function runCodexAppServer(run, prompt, images, resumeSessionId, env, gitB
 		return;
 	}
 	if (run.status !== 'cancelled') await finalizeDelegation(run, { code: errorMessage ? 1 : 0, errorMessage, gitBefore });
+}
+
+function encodeVarint(value) {
+	let v = BigInt(value);
+	const out = [];
+	do {
+		let byte = Number(v & 0x7fn);
+		v >>= 7n;
+		if (v > 0n) byte |= 0x80;
+		out.push(byte);
+	} while (v > 0n);
+	return Buffer.from(out);
+}
+
+function decodeVarint(buf, offset) {
+	let val = 0n;
+	let shift = 0n;
+	let i = offset;
+	while (i < buf.length) {
+		const b = buf[i++];
+		val |= BigInt(b & 0x7f) << shift;
+		if ((b & 0x80) === 0) return { value: val, next: i };
+		shift += 7n;
+		if (shift > 63n) return null;
+	}
+	return null;
+}
+
+export function replaceProtobufStringAtPath(buf, fieldPath, fromValue, toValue) {
+	if (!Buffer.isBuffer(buf) || !buf.length || !Array.isArray(fieldPath) || !fieldPath.length) return null;
+	const targetField = fieldPath[0];
+	const restPath = fieldPath.slice(1);
+	const fromBuf = Buffer.from(fromValue, 'utf8');
+	const toBuf = Buffer.from(toValue, 'utf8');
+	const chunks = [];
+	let i = 0;
+	let changed = false;
+	while (i < buf.length) {
+		const fieldStart = i;
+		const tagRes = decodeVarint(buf, i);
+		if (!tagRes) return null;
+		const tag = tagRes.value;
+		const fieldNum = Number(tag >> 3n);
+		const wireType = Number(tag & 7n);
+		if (fieldNum <= 0 || ![0, 1, 2, 5].includes(wireType)) return null;
+		i = tagRes.next;
+		if (wireType === 0) {
+			const v = decodeVarint(buf, i);
+			if (!v) return null;
+			i = v.next;
+			chunks.push(buf.subarray(fieldStart, i));
+		} else if (wireType === 1) {
+			if (i + 8 > buf.length) return null;
+			i += 8;
+			chunks.push(buf.subarray(fieldStart, i));
+		} else if (wireType === 5) {
+			if (i + 4 > buf.length) return null;
+			i += 4;
+			chunks.push(buf.subarray(fieldStart, i));
+		} else if (wireType === 2) {
+			const lenRes = decodeVarint(buf, i);
+			if (!lenRes) return null;
+			const len = Number(lenRes.value);
+			const payloadStart = lenRes.next;
+			if (len < 0 || payloadStart + len > buf.length) return null;
+			const payload = buf.subarray(payloadStart, payloadStart + len);
+			i = payloadStart + len;
+			if (fieldNum === targetField) {
+				if (restPath.length === 0) {
+					if (payload.equals(fromBuf)) {
+						chunks.push(encodeVarint(tag), encodeVarint(toBuf.length), toBuf);
+						changed = true;
+						continue;
+					}
+				} else {
+					const nested = replaceProtobufStringAtPath(payload, restPath, fromValue, toValue);
+					if (nested) {
+						chunks.push(encodeVarint(tag), encodeVarint(nested.length), nested);
+						changed = true;
+						continue;
+					}
+				}
+			}
+			chunks.push(buf.subarray(fieldStart, i));
+		}
+	}
+	return changed ? Buffer.concat(chunks) : null;
+}
+
+export function resolveAntigravityProjectIdForWorkspace(workspace) {
+	const root = localRoot(workspace);
+	if (!root) return null;
+	try {
+		const { projects } = antigravityProjects();
+		const candidates = projects.filter((p) => p.id && p.id !== 'default-cli-project' && Array.isArray(p.roots) && p.roots.length > 0);
+		// Prefer exact workspace root match; fall back to deepest containing project root.
+		const exact = candidates.find((p) => p.roots.includes(root));
+		if (exact) return exact.id;
+		let best = null;
+		let bestLen = -1;
+		for (const p of candidates) {
+			for (const r of p.roots) {
+				if ((root === r || root.startsWith(r + '/')) && r.length > bestLen) {
+					best = p.id;
+					bestLen = r.length;
+				}
+			}
+		}
+		return best;
+	} catch {
+		return null;
+	}
+}
+
+export function promoteAntigravitySessionForDesktop(sessionId, workspace, { geminiDir = null } = {}) {
+	if (!sessionId || !/^[a-f0-9-]{36}$/i.test(sessionId)) return false;
+	const projectId = resolveAntigravityProjectIdForWorkspace(workspace);
+	if (!projectId) return false;
+	const root = geminiDir || process.env.FUSION_HISTORY_GEMINI_DIR || path.join(os.homedir(), '.gemini');
+	const agyDir = path.join(root, 'antigravity');
+	const summariesDbPath = path.join(agyDir, 'conversation_summaries.db');
+	const convDbPath = path.join(agyDir, 'conversations', `${sessionId}.db`);
+	let updated = false;
+
+	if (fs.existsSync(convDbPath)) {
+		let db;
+		try {
+			db = new DatabaseSync(convDbPath);
+			db.exec('PRAGMA busy_timeout = 3000');
+			const row = db.prepare('SELECT id, data FROM trajectory_metadata_blob WHERE id = ?').get('main');
+			if (row?.data) {
+				const raw = Buffer.from(row.data);
+				const patched = replaceProtobufStringAtPath(raw, [18], 'default-cli-project', projectId);
+				if (patched) {
+					db.prepare('UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?').run(patched, 'main');
+					updated = true;
+				}
+			}
+		} catch {} finally {
+			try { db?.close(); } catch {}
+		}
+	}
+
+	if (fs.existsSync(summariesDbPath)) {
+		let db;
+		try {
+			db = new DatabaseSync(summariesDbPath);
+			db.exec('PRAGMA busy_timeout = 3000');
+			const row = db.prepare('SELECT project_id, raw_summary FROM conversation_summaries WHERE conversation_id = ?').get(sessionId);
+			if (row && row.project_id === 'default-cli-project') {
+				const raw = row.raw_summary ? Buffer.from(row.raw_summary) : null;
+				const patched = raw ? replaceProtobufStringAtPath(raw, [17, 18], 'default-cli-project', projectId) : null;
+				if (patched) {
+					db.prepare('UPDATE conversation_summaries SET project_id = ?, raw_summary = ? WHERE conversation_id = ?').run(projectId, patched, sessionId);
+				} else {
+					db.prepare('UPDATE conversation_summaries SET project_id = ? WHERE conversation_id = ?').run(projectId, sessionId);
+				}
+				updated = true;
+			}
+		} catch {} finally {
+			try { db?.close(); } catch {}
+		}
+	}
+	return updated;
 }
 
 function promoteCodexThreadForDesktop(threadId, title) {

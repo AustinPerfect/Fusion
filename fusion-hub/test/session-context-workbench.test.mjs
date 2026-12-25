@@ -11,7 +11,7 @@ const { store } = await import('../src/state.mjs');
 const { buildTurnPrompt, cancelQueuedTurn, chatSnapshot, conversationMetrics, exportChatMarkdown, forkChat, listChats, sendChatMessage, updateChat } = await import('../src/chats.mjs');
 const { formatReviewMessage } = await import('../src/reviews.mjs');
 const { isBackgroundPrompt } = await import('../src/history-identity.mjs');
-const { buildLeadToolPrompt, rememberScopedWorkerSession, resolveScopedWorkerSession, selectAutoPermissionOption } = await import('../src/workers.mjs');
+const { buildLeadToolPrompt, rememberScopedWorkerSession, replaceProtobufStringAtPath, resolveScopedWorkerSession, selectAutoPermissionOption } = await import('../src/workers.mjs');
 const { syncWorkbenchTurnPolicy, workbenchTurnPolicy } = await import('../src/codex-native.mjs');
 const { codexQuota, geminiQuota, quotaRouting, sanitizeRoutingPreferences } = await import('../src/usage.mjs');
 
@@ -457,4 +457,32 @@ test('buildTurnPrompt keeps Antigravity clean first turn free of internal wrappe
 	});
 	assert.equal(built.mode, 'clean');
 	assert.equal(built.prompt, '帮我看看这个图标');
+});
+
+test('replaceProtobufStringAtPath safely re-encodes flat [18] and nested [17, 18] project_id fields', () => {
+	// Field 1 (varint = 42), Field 18 (string = "default-cli-project"), Field 2 (string = "keep")
+	const inner = Buffer.concat([
+		Buffer.from([0x08, 42]),
+		Buffer.from([0x92, 0x01, 19]), Buffer.from('default-cli-project', 'utf8'),
+		Buffer.from([0x12, 4]), Buffer.from('keep', 'utf8'),
+	]);
+	const targetUuid = '2874a0c5-ec06-4724-91be-2b0c440ab402';
+	const patchedFlat = replaceProtobufStringAtPath(inner, [18], 'default-cli-project', targetUuid);
+	assert.ok(patchedFlat);
+	assert.equal(patchedFlat.length, inner.length + (targetUuid.length - 'default-cli-project'.length));
+	assert.ok(patchedFlat.includes(Buffer.from(targetUuid, 'utf8')));
+	assert.ok(patchedFlat.includes(Buffer.from('keep', 'utf8')));
+	// Round-trip back to original must be byte-for-byte identical
+	const restoredFlat = replaceProtobufStringAtPath(patchedFlat, [18], targetUuid, 'default-cli-project');
+	assert.deepEqual(restoredFlat, inner);
+
+	// Wrap inside field 17 (tag = (17<<3)|2 = 0x8a 0x01) + trailing sibling field 3
+	const outer = Buffer.concat([
+		Buffer.from([0x8a, 0x01, inner.length]), inner,
+		Buffer.from([0x1a, 3]), Buffer.from('end', 'utf8'),
+	]);
+	const patchedOuter = replaceProtobufStringAtPath(outer, [17, 18], 'default-cli-project', targetUuid);
+	assert.ok(patchedOuter);
+	const restoredOuter = replaceProtobufStringAtPath(patchedOuter, [17, 18], targetUuid, 'default-cli-project');
+	assert.deepEqual(restoredOuter, outer);
 });
