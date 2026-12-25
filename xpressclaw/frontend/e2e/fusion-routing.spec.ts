@@ -302,3 +302,189 @@ test('Saturn chat UI shows routing reason, pinned sidebar group, search snippets
 	await expect(metrics).toContainText('3 次执行');
 	await expect(metrics).toContainText('工具 5 次 · 改动 2 个文件 · 1.8K tokens（缓存 400）');
 });
+
+test('Saturn desktop shell supports multi-theme switching, command palette, live status badges and preview split pane', async ({ page }) => {
+	const makeNewChat = () => ({
+		id: 'new',
+		title: '新对话',
+		lead: sol.id,
+		workspace: '/demo',
+		notes: '',
+		sharedContext: [],
+		protected: false,
+		trashAt: null,
+		imported: null,
+		codexChoices: directory,
+		models: [
+			{ ...sol, name: 'Codex', hasSession: false },
+			{ ...ds, name: 'DeepSeek', hasSession: false },
+			{ ...gemini, name: 'Antigravity', hasSession: false },
+		],
+		messages: [],
+		hasEarlier: false,
+		turns: [],
+		queuedTurns: [],
+		reviews: [],
+		linkedRuns: [],
+		relatedRuns: [],
+	});
+
+	await page.route('**/api/**', async r => {
+		const url = new URL(r.request().url());
+		const path = url.pathname;
+		if (path === '/api/auth/bootstrap') return r.fulfill({ json: { instance_id: 'fusion-local', authentication_enabled: false } });
+		if (path === '/api/health') return r.fulfill({ json: { status: 'ok', release: 'Saturn', version: '0.9.1' } });
+		if (path === '/api/usage') return r.fulfill({ json: {
+			fetched_at: new Date().toISOString(), accounts: [{ ...account('plus'), windows: [] }],
+			routing: ok, deferred_automations: [],
+		} });
+		if (path === '/api/fusion/chats') {
+			return r.fulfill({ json: [
+				{ id: 'chat-running', title: '正在重构 UI', updatedAt: '2026-12-24T10:00:00Z', source: null, projectId: 'p1', projectName: 'Fusion', pinned: false, status: 'running', activeWorker: 'antigravity', changedFileCount: 0 },
+				{ id: 'chat-files', title: '已改文件线程', updatedAt: '2026-12-24T09:00:00Z', source: null, projectId: 'p1', projectName: 'Fusion', pinned: false, status: 'idle', lead: 'codex-worker', changedFileCount: 4 },
+			] });
+		}
+		if (path === '/api/fusion/chats/new') return r.fulfill({ json: makeNewChat() });
+		return r.fulfill({ json: [] });
+	});
+
+	await page.goto('/conversations/new');
+	await expect(page.getByText('Saturn 0.9.1')).toBeVisible();
+	await expect(page.getByText('运行中')).toBeVisible();
+	await expect(page.getByText('4f')).toBeVisible();
+
+	// Starter prompt card prefills the composer.
+	await page.getByRole('button', { name: /审查当前改动/ }).click();
+	await expect(page.getByRole('textbox', { name: '发给当前主控' })).toHaveValue(/只读审查当前仓库/);
+
+	// Live preview split pane opens from unified toolbar.
+	await page.getByRole('button', { name: '实时预览' }).click();
+	await expect(page.getByRole('region', { name: '实时预览' })).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Vite :5173' })).toBeVisible();
+
+	// Theme picker popover switches visual theme & dark mode and persists across reload.
+	await page.getByRole('button', { name: '切换主题与外观' }).click();
+	const picker = page.getByRole('dialog', { name: '切换主题与外观' });
+	await expect(picker).toBeVisible();
+	await picker.locator('[data-fusion-mode="dark"]').click();
+	await picker.locator('[data-fusion-style-option="claude"]').click();
+	await expect(page.locator('html')).toHaveClass(/dark/);
+	await expect(page.locator('html')).toHaveAttribute('data-fusion-style', 'claude');
+
+	await page.reload();
+	await expect(page.locator('html')).toHaveClass(/dark/);
+	await expect(page.locator('html')).toHaveAttribute('data-fusion-style', 'claude');
+
+	// Command palette switches to Linear light theme instantly.
+	await page.getByRole('button', { name: '命令面板' }).click();
+	const palette = page.getByRole('dialog', { name: '命令面板' });
+	await expect(palette).toBeVisible();
+	await palette.getByRole('textbox', { name: '搜索命令或主题' }).fill('Linear');
+	await palette.getByRole('option', { name: /Linear 极客/ }).click();
+	await expect(page.locator('html')).toHaveAttribute('data-fusion-style', 'linear');
+});
+
+test('running chat renders per-model live summary cards, steer button, single scrollbar and pinned composer', async ({ page }) => {
+	let lastTurnPost: Record<string, unknown> | null = null;
+	const longMessages = Array.from({ length: 30 }, (_, i) => ({
+		id: i + 1,
+		conversation_id: 'chat-live-board',
+		sender_type: i % 2 === 0 ? 'user' : 'agent',
+		sender_id: i % 2 === 0 ? 'user' : 'antigravity',
+		sender_name: i % 2 === 0 ? '你' : 'Antigravity',
+		content: `第 ${i + 1} 条测试消息，用于验证长对话不会产生双滚动条或底部空白。`,
+		message_type: i % 2 === 0 ? 'message' : 'response',
+		created_at: '2026-12-24T11:00:00.000Z',
+		metadata: {},
+	}));
+	await page.route('**/api/**', async r => {
+		const url = new URL(r.request().url());
+		const path = url.pathname;
+		if (path === '/api/auth/bootstrap') return r.fulfill({ json: { instance_id: 'fusion-local', authentication_enabled: false } });
+		if (path === '/api/health') return r.fulfill({ json: { status: 'ok', release: 'Saturn', version: '0.9.1' } });
+		if (path === '/api/usage') return r.fulfill({ json: {
+			fetched_at: new Date().toISOString(), accounts: [], routing: ok, deferred_automations: [],
+		} });
+		if (path === '/api/fusion/chats') return r.fulfill({ json: [] });
+		if (path === '/api/fusion/chats/chat-live-board/turns' && r.request().method() === 'POST') {
+			lastTurnPost = r.request().postDataJSON();
+			return r.fulfill({ json: { id: 'q-1', status: 'queued', steering: lastTurnPost?.mode === 'steer' } });
+		}
+		if (path === '/api/fusion/chats/chat-live-board') {
+			return r.fulfill({ json: {
+				id: 'chat-live-board',
+				canonicalId: 'chat-live-board',
+				title: '多模型摘要与引导验证',
+				lead: gemini.id,
+				workspace: '/demo',
+				notes: '',
+				sharedContext: [],
+				protected: false,
+				trashAt: null,
+				imported: null,
+				codexChoices: directory,
+				models: [
+					{ ...sol, name: 'Codex', hasSession: true },
+					{ ...ds, name: 'DeepSeek', hasSession: false },
+					{ ...gemini, name: 'Antigravity', hasSession: true },
+				],
+				messages: longMessages,
+				hasEarlier: false,
+				turns: [{
+					id: 'turn-run-1',
+					worker: gemini.id,
+					model: gemini.model,
+					status: 'running',
+					delegationId: 'dlg-live-1',
+					error: null,
+					run: {
+						worker: gemini.id,
+						delegationId: 'dlg-live-1',
+						status: 'running',
+						model: gemini.model,
+						summary: '正在修改 FusionChat.svelte',
+						timeline: [
+							{ id: 'tl-1', kind: 'thought', text: '先检查滚动容器与底部输入框约束' },
+							{ id: 'tl-2', kind: 'step', text: '正在修改 FusionChat.svelte' },
+						],
+						toolCalls: 3,
+						files: ['FusionChat.svelte'],
+						steps: [],
+						activities: [],
+					},
+				}],
+				queuedTurns: [],
+				reviews: [],
+				linkedRuns: [],
+				relatedRuns: [],
+			} });
+		}
+		return r.fulfill({ json: [] });
+	});
+
+	await page.setViewportSize({ width: 1280, height: 780 });
+	await page.goto('/conversations/chat-live-board');
+
+	// Verify per-model live summary card renders milestones cleanly.
+	const liveBoard = page.getByRole('region', { name: '各模型实时进展' });
+	await expect(liveBoard).toContainText('先检查滚动容器与底部输入框约束');
+	await expect(liveBoard).toContainText('正在修改 FusionChat.svelte');
+	await expect(liveBoard).toContainText('3 工具');
+
+	// Verify zero double scrollbar & composer locked to viewport bottom.
+	const layout = await page.evaluate(() => {
+		const view = document.querySelector('.fusion-view') as HTMLElement;
+		const composerArea = document.querySelector('.fusion-composer-area') as HTMLElement;
+		return {
+			viewOverflow: view.scrollHeight - view.clientHeight,
+			composerBottomGap: Math.abs(window.innerHeight - composerArea.getBoundingClientRect().bottom),
+		};
+	});
+	expect(layout.viewOverflow).toBeLessThanOrEqual(2);
+	expect(layout.composerBottomGap).toBeLessThanOrEqual(4);
+
+	// Verify mid-turn immediate steering works with Enter / button.
+	await page.getByRole('textbox', { name: '发给当前主控' }).fill('先别改别的，立刻修滚动条');
+	await page.getByRole('button', { name: '立即引导' }).click();
+	expect(lastTurnPost).toMatchObject({ prompt: '先别改别的，立刻修滚动条', mode: 'steer' });
+});

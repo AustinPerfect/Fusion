@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { createZstdDecompress } from 'node:zlib';
 import { executables } from './executables.mjs';
 import { importClaudeHistory } from './claude-history.mjs';
-import { originalMessageImages } from './attachments.mjs';
+import { originalMessageImages, previewBase64Image } from './attachments.mjs';
 
 const home = os.homedir();
 const codexRoot = process.env.FUSION_HISTORY_CODEX_DIR || process.env.CODEX_HOME || path.join(home, '.codex');
@@ -253,7 +253,12 @@ export async function fromCodexRollout(lines, logicalId = null, ownOnly = false)
 			const { text, attachments, images } = userContent(item.content);
 			append(turn, 'user', text, timestamp(record.timestamp), attachments, images);
 		} else if (item?.type === 'message' && item.role === 'assistant') {
-			append(turn, 'assistant', (item.content ?? []).filter((block) => block.type === 'output_text').map((block) => block.text).join('\n'), timestamp(record.timestamp));
+			const text = (item.content ?? []).filter((block) => block.type === 'output_text').map((block) => block.text).join('\n');
+			const { count, images } = originalMessageImages(item.content);
+			append(turn, 'assistant', text, timestamp(record.timestamp), count, images);
+		} else if (item?.type === 'image_generation_call' && typeof item.result === 'string') {
+			const preview = previewBase64Image(item.result, 'image/png', 'codex-image.png');
+			if (preview) append(turn, 'assistant', '', timestamp(record.timestamp), 1, [preview]);
 		} else if (isToolItem(item) && typeof (item.call_id || item.id) === 'string') {
 			const id = item.call_id || item.id;
 			if (!trace.activities.has(id)) {
@@ -444,29 +449,31 @@ function agyDiskIndex(folder) {
 		} finally { db.close(); }
 	}
 	const conversations = path.join(dir, 'conversations');
-	const files = fs.existsSync(conversations) ? fs.readdirSync(conversations)
-		.filter((name) => name.endsWith('.db') && sessionPattern.test(path.parse(name).name))
-		.map((name) => path.parse(name).name) : [];
+	const files = fs.existsSync(conversations) ? [...new Set(fs.readdirSync(conversations)
+		.filter((name) => /\.(?:db|pb)$/i.test(name) && sessionPattern.test(path.parse(name).name))
+		.map((name) => path.parse(name).name))] : [];
 	return { records, files };
 }
 
-async function importAgy(folder, publish, known, hidden, live, target) {
+async function importAgy(folder, publish, known, hidden, live, target, force = false) {
 	const disk = agyDiskIndex(folder);
 	if (!fs.existsSync(path.join(geminiRoot, folder)) || !fs.existsSync(agyBinary)) return;
 	const source = folder === 'antigravity' ? 'antigravity-desktop' : 'antigravity-cli';
 	const versioned = (record) => {
 		const stamp = Date.parse(timestamp(record.updatedAt) || '');
-		const file = Number.isFinite(stamp) ? null : path.join(geminiRoot, folder, 'conversations', record.id + '.db');
-		const stat = file && fs.statSync(file, { throwIfNoEntry: false });
+		const pbFile = path.join(geminiRoot, folder, 'conversations', record.id + '.pb');
+		const dbFile = path.join(geminiRoot, folder, 'conversations', record.id + '.db');
+		const stat = fs.statSync(pbFile, { throwIfNoEntry: false }) || fs.statSync(dbFile, { throwIfNoEntry: false });
 		const updatedAt = Number.isFinite(stamp) ? record.updatedAt : stat?.mtime.toISOString();
-		const fingerprint = stat ? [record.title, record.cwd, updatedAt, stat.size] : [record.title, record.cwd, updatedAt];
+		const fingerprint = stat ? [record.title, record.cwd, updatedAt, stat.size, stat.mtimeMs] : [record.title, record.cwd, updatedAt];
 		return { ...record, updatedAt,
 			signature: createHash('sha256').update(JSON.stringify(fingerprint)).digest('hex'),
-			updated: Date.parse(timestamp(updatedAt) || '') || 0,
+			updated: Math.max(Date.parse(timestamp(updatedAt) || '') || 0, stat?.mtimeMs || 0),
 		};
 	};
 	const pending = (record) => {
 		const id = conversationId(source, record.id);
+		if (force && target && id === target) return true;
 		const previous = known[id];
 		return !hidden.has(id) && previous?.signature !== versioned(record).signature
 			&& (!live || !previous || previous.signature || Date.parse(previous.updatedAt || '') < versioned(record).updated);
@@ -593,13 +600,13 @@ async function deliver(source, record, messages, publish) {
 		type: 'conversation', source, id: record.id, title: (record.title?.trim() || fallbackTitle || '未命名对话').slice(0, 160),
 		cwd: workspaceFor(record.cwd), archived: !!record.archived,
 		createdAt: timestamp(record.createdAt), updatedAt: timestamp(record.updatedAt),
-		signature: record.signature, sourceVersion: record.updated, historyStatus: record.historyStatus, ...(source === 'codex' ? { attachmentFormat: 2 } : {}),
+		signature: record.signature, sourceVersion: record.updated, historyStatus: record.historyStatus, ...(source === 'codex' ? { attachmentFormat: 3 } : {}),
 		messages,
 	});
 }
 
 async function run(source, publish, options) {
-	const { live, target, known, background, fullScan, continuations = {} } = options;
+	const { live, target, known, background, fullScan, force = false, continuations = {} } = options;
 	const hidden = new Set(background);
 	if (source === 'all' || source === 'codex') {
 		try {
@@ -618,7 +625,7 @@ async function run(source, publish, options) {
 				const records = candidates.map((record) => {
 					const stat = record.file ? fs.statSync(record.file, { throwIfNoEntry: false }) : null;
 					const updated = Math.max(Date.parse(timestamp(record.updatedAt) ?? '') || 0, stat?.mtimeMs || 0);
-					const fingerprint = [record.title, record.archived, stat?.size, stat?.mtimeMs, record.updatedAt, 'native-activities-v1'];
+					const fingerprint = [record.title, record.archived, stat?.size, stat?.mtimeMs, record.updatedAt, 'native-activities-v2'];
 					if (record.file && /_[a-f0-9-]{36}\.jsonl(?:\.zst)?$/i.test(record.file)) fingerprint.push(path.basename(record.file).replace(/\.zst$/, ''));
 					const signature = createHash('sha256').update(JSON.stringify(fingerprint)).digest('hex');
 					return { ...record, file: stat ? record.file : null, signature, updated };
@@ -657,7 +664,7 @@ async function run(source, publish, options) {
 					}
 					if (live && !target && record.sourceKind === 'exec' && !record.file) continue;
 					const previous = known[id];
-					const unchanged = record.signature === previous?.signature;
+					const unchanged = !force && record.signature === previous?.signature;
 					const recentlyChecked = !previous?.historyStatus || Date.parse(previous.checkedAt || '') > Date.now() - 15 * 60_000;
 					if ((unchanged && live && !target && recentlyChecked) || (unchanged && !previous?.historyStatus) || (live && !target && previous && !previous.signature
 						&& record.updated < Date.now() - 48 * 60 * 60_000 && record.updated <= Date.parse(previous.updatedAt || '') + 60_000)) {
@@ -679,7 +686,7 @@ async function run(source, publish, options) {
 	if (['all', 'antigravity', 'antigravity-desktop', 'antigravity-cli'].includes(source)) {
 		const folders = source === 'antigravity-desktop' ? ['antigravity'] : source === 'antigravity-cli' ? ['antigravity-cli'] : ['antigravity', 'antigravity-cli'];
 		for (const folder of folders) {
-			try { await importAgy(folder, publish, known, hidden, live, target); }
+			try { await importAgy(folder, publish, known, hidden, live, target, force); }
 			catch { await publish({ type: 'source-error', source: folder === 'antigravity' ? 'antigravity-desktop' : folder }); }
 		}
 	}

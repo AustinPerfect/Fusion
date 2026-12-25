@@ -64,9 +64,8 @@
 {#if entries.length || files.length}
 	{@const Icon = types[category(entries[0] ?? {id:''})].icon}
 	<details class="activity-group">
-		<summary><Icon size={15} strokeWidth={1.7}/><span class="owner" title={model}>{model}</span><span class="label" title={headline}>{headline}</span>
-			{#if duration}<small>{duration}</small>{/if}
-			{#if entries.some(failed)}<small class="failure">有失败项</small>{/if}<ChevronRight size={14}/></summary>
+		<summary><Icon size={15} strokeWidth={1.7}/>{#if model}<span class="owner" title={model}>{model}</span>{/if}<span class="label" title={headline}>{headline}</span>
+			{#if duration}<small>{duration}</small>{/if}<ChevronRight size={14}/></summary>
 		<div class="steps">
 			{#if task}<div class="task">{task}</div>{/if}
 			{#each entries as row}

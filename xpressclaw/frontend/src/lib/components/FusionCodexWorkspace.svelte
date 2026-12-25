@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ArrowDownToLine, ArrowUpFromLine, Check, Copy, FileDiff, GitBranch, GitFork, RefreshCw } from '@lucide/svelte';
+	import { ArrowDownToLine, ArrowUpFromLine, Check, Copy, FileDiff, GitBranch, GitFork, MessageSquarePlus, RefreshCw } from '@lucide/svelte';
 
 	type Change = {
 		path: string;
@@ -47,6 +47,15 @@
 	const files = $derived(staged ? stagedFiles : unstagedFiles);
 	const availableBranches = $derived(data?.branches.filter((branch) => !branch.current && !branch.worktreePath) ?? []);
 	const lines = $derived(diff?.diff.split('\n').slice(0, visibleLineLimit) ?? []);
+	const diffStats = $derived.by(() => {
+		let added = 0;
+		let removed = 0;
+		for (const line of lines) {
+			if (line.startsWith('+') && !line.startsWith('+++')) added += 1;
+			else if (line.startsWith('-') && !line.startsWith('---')) removed += 1;
+		}
+		return { added, removed };
+	});
 	const truncatedPreview = $derived(diff?.truncated || (diff?.diff.split('\n', visibleLineLimit + 1).length ?? 0) > visibleLineLimit);
 
 	async function request<T>(url: string, body?: object): Promise<T> {
@@ -175,11 +184,11 @@
 	}
 
 	function lineStyle(line: string) {
-		if (line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('+++ ') || line.startsWith('--- ')) return 'text-muted-foreground';
+		if (line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('+++ ') || line.startsWith('--- ')) return 'text-muted-foreground font-medium';
 		if (line.startsWith('@@')) return 'bg-primary/10 text-primary';
-		if (line.startsWith('+')) return 'bg-emerald-500/10';
-		if (line.startsWith('-')) return 'bg-red-500/10';
-		return '';
+		if (line.startsWith('+')) return 'border-l-2 border-emerald-500/70 bg-emerald-500/10';
+		if (line.startsWith('-')) return 'border-l-2 border-red-500/70 bg-red-500/10';
+		return 'border-l-2 border-transparent';
 	}
 </script>
 
@@ -241,6 +250,13 @@
 									{#if file.conflicted}<span class="text-destructive"> · 冲突</span>{/if}
 								</span>
 							</button>
+							{#if onDraft}
+								<button type="button" title="针对此文件起草审阅或修改要求" aria-label={'针对 ' + file.path + ' 提问或要求修改'}
+									class="shrink-0 border-l border-border px-2 text-muted-foreground hover:bg-accent hover:text-primary"
+									onclick={() => onDraft?.('请重点审阅文件 ' + JSON.stringify(file.path) + ' 当前' + (staged ? '已暂存' : '未暂存') + '的改动，指出潜在 bug 或可改进点：')}>
+									<MessageSquarePlus size={13} />
+								</button>
+							{/if}
 							<button type="button" title={staged ? '取消暂存' : '暂存'} aria-label={(staged ? '取消暂存 ' : '暂存 ') + file.path}
 								class="shrink-0 border-l border-border px-2 text-muted-foreground hover:bg-accent hover:text-primary disabled:opacity-50"
 								disabled={!!action} onclick={() => void mutate(staged ? 'unstage' : 'stage', { path: file.path })}>
@@ -260,13 +276,22 @@
 			<p class="break-words text-xs text-destructive" role="alert">{diffError}</p>
 		{:else if diff?.diff}
 			<div class="overflow-hidden rounded-md border border-border">
-				<div class="flex min-w-0 items-center justify-between gap-2 border-b border-border bg-muted/30 px-2 py-1.5">
-					<h3 class="truncate text-xs font-medium" title={selected || '全部 Diff'}>{selected || '全部 Diff'}</h3>
+				<div class="flex min-w-0 items-center justify-between gap-2 border-b border-border bg-muted/30 px-2.5 py-1.5">
+					<div class="flex min-w-0 items-center gap-2">
+						<h3 class="truncate text-xs font-medium" title={selected || '全部 Diff'}>{selected || '全部 Diff'}</h3>
+						{#if diffStats.added > 0 || diffStats.removed > 0}
+							<span class="shrink-0 font-mono text-[11px]">
+								<span class="text-emerald-600 dark:text-emerald-400">+{diffStats.added}</span>
+								{' '}
+								<span class="text-red-600 dark:text-red-400">-{diffStats.removed}</span>
+							</span>
+						{/if}
+					</div>
 					<button type="button" class={controlClass} onclick={() => void copy(diff?.diff ?? '', '已复制 Diff。')}><Copy size={12} />复制</button>
 				</div>
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users can scroll the full diff.) -->
-				<div class="max-h-72 overflow-auto bg-background focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" tabindex="0" role="region" aria-label="Git Diff">
-					<pre class="py-1 text-[11px] leading-5"><code>{#each lines as line}<span class={'block min-w-max px-2 ' + lineStyle(line)}>{line || ' '}</span>{/each}</code></pre>
+				<div class="max-h-[46vh] overflow-auto bg-background focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary" tabindex="0" role="region" aria-label="Git Diff">
+					<pre class="py-1 font-mono text-[11.5px] leading-5"><code>{#each lines as line}<span class={'block min-w-max px-2 ' + lineStyle(line)}>{line || ' '}</span>{/each}</code></pre>
 				</div>
 				{#if truncatedPreview}
 					<p class="border-t border-border px-2 py-1.5 text-xs text-muted-foreground">预览仅显示部分内容。</p>

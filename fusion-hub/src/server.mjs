@@ -20,7 +20,7 @@ import { generateFusionModelCatalog, listAvailablePrimaryModels, watchCodexModel
 import { handleCodexProxyRequest } from './codex-proxy.mjs';
 import { createReview, followUpReview, getReview, listReviews, ReviewError } from './reviews.mjs';
 import { listPrompts } from './prompt-library.mjs';
-import { nativeConversationWork, cancelChatTurn, cancelQueuedTurn, retryChatTurn, forkChat, exportChatMarkdown, chatModelSettings, chatSnapshot, createChat, listChats, sendChatMessage, setChatTrash, startChatReview, updateChat, ChatError } from './chats.mjs';
+import { nativeConversationWork, cancelChatTurn, cancelQueuedTurn, runQueuedTurnNow, retryChatTurn, forkChat, exportChatMarkdown, chatModelSettings, chatSnapshot, createChat, listChats, sendChatMessage, setChatTrash, startChatReview, updateChat, ChatError } from './chats.mjs';
 
 import { isBackgroundConversation, isImportedChat, listHistory, refreshConversationHistory, startCodexMirror, startHistoryImport, startProviderMirrors } from './history-import.mjs';
 import { ConversationLinkError, canonicalConversation, initializeConversationLinks, linkSettings, linksForView, updateConversationLinks } from './conversation-links.mjs';
@@ -694,7 +694,7 @@ const server = http.createServer(async (req, res) => {
 			return sendJson(res, 405, { error: '画布接口不支持此请求。' });
 		}
 
-		const chatMatch = pathname.match(/^\/api\/fusion\/chats\/([^/]+)(?:\/(turns|reviews|queue|fork|export)(?:\/([^/]+)(?:\/(cancel|retry))?)?)?$/);
+		const chatMatch = pathname.match(/^\/api\/fusion\/chats\/([^/]+)(?:\/(turns|reviews|queue|fork|export)(?:\/([^/]+)(?:\/(cancel|retry|run))?)?)?$/);
 		if (chatMatch) {
 			const id = decodeURIComponent(chatMatch[1]);
 			const [, , operation, itemId, action] = chatMatch;
@@ -715,7 +715,7 @@ const server = http.createServer(async (req, res) => {
 					const sync = refreshConversationHistory(id, { force: foreground });
 					if (sync && foreground) {
 						let timer;
-						try { await Promise.race([sync, new Promise((resolve) => { timer = setTimeout(resolve, 1_000); })]); }
+						try { await Promise.race([sync, new Promise((resolve) => { timer = setTimeout(resolve, 8_000); })]); }
 						finally { clearTimeout(timer); }
 					}
 				}
@@ -735,6 +735,7 @@ const server = http.createServer(async (req, res) => {
 			if (!operation && method === 'DELETE') return sendJson(res, 200, setChatTrash(id, true));
 			if (method === 'POST' && operation === 'fork' && !itemId) return sendJson(res, 201, forkChat(id));
 			if (method === 'DELETE' && operation === 'queue' && itemId && !action) return sendJson(res, 200, cancelQueuedTurn(id, decodeURIComponent(itemId)));
+			if (method === 'POST' && operation === 'queue' && itemId && action === 'run') return sendJson(res, 202, runQueuedTurnNow(id, decodeURIComponent(itemId)));
 			if (method === 'POST' && operation === 'turns' && itemId && action === 'cancel') return sendJson(res, 200, cancelChatTurn(id, decodeURIComponent(itemId)));
 			if (method === 'POST' && operation === 'turns' && itemId && action === 'retry') return sendJson(res, 202, retryChatTurn(id, decodeURIComponent(itemId)));
 			if (method === 'POST' && (operation === 'turns' || operation === 'reviews') && !itemId) {

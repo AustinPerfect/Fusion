@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { store, nowIso, uid, WORKER_DEFINITIONS } from './state.mjs';
-import { cancelDelegation, dispatchToWorker, waitForDelegation } from './workers.mjs';
+import { canSteerDelegation, cancelDelegation, dispatchToWorker, steerDelegation, waitForDelegation } from './workers.mjs';
 import { createReview } from './reviews.mjs';
 import { modelSettings, validateWorkerSelection, workerSelection, codexChoices } from './model-options.mjs';
 import { conversationHistoryStatus, isBackgroundConversation, continuationMessages, visibleHistory } from './history-import.mjs';
@@ -31,8 +31,51 @@ export class ChatError extends Error {
 	}
 }
 
+function chatLiveMeta(conversationId) {
+	const room = store.state.chatRooms[conversationId];
+	const turns = room?.turns ?? [];
+	const activeTurn = turns.findLast(inProgress);
+	const reviewing = store.state.reviews.find((review) => review.conversationId === conversationId
+		&& ['reviewing', 'synthesizing'].includes(review.rounds.at(-1)?.status));
+	const activeDelegation = store.state.delegations.find((run) => run.conversationId === conversationId && inProgress(run));
+	const liveCodex = currentCodexActivities(conversationId, store.state.conversations.find((c) => c.id === conversationId)?.imported ?? null)
+		.some((item) => item.generating);
+
+	let status = 'idle';
+	let activeWorker = room?.lead ?? null;
+	if (activeTurn?.status === 'running' || activeDelegation?.status === 'running' || liveCodex) {
+		status = 'running';
+		activeWorker = activeTurn?.worker ?? activeDelegation?.worker ?? activeWorker;
+	} else if (reviewing) {
+		status = 'reviewing';
+	} else if (activeTurn?.status === 'queued' || activeDelegation?.status === 'queued' || room?.queuedTurns?.length) {
+		status = 'queued';
+		activeWorker = activeTurn?.worker ?? activeDelegation?.worker ?? activeWorker;
+	} else if (turns.at(-1)?.status === 'failed') {
+		status = 'failed';
+	}
+
+	const files = new Set();
+	for (const turn of turns.slice(-6)) {
+		for (const f of turn.run?.files ?? []) files.add(f);
+	}
+	for (const run of store.state.delegations) {
+		if (run.conversationId === conversationId) {
+			for (const f of run.files ?? []) files.add(f);
+		}
+	}
+
+	return {
+		status,
+		activeWorker,
+		lead: room?.lead ?? null,
+		changedFileCount: files.size,
+	};
+}
+
 function chatSummary(conversation, match = null) {
 	const project = projectFor(conversation);
+	const live = chatLiveMeta(conversation.id);
 	return {
 		id: conversation.id,
 		title: visibleTitle(conversation) || '新对话',
@@ -44,6 +87,10 @@ function chatSummary(conversation, match = null) {
 		pinnedAt: conversation.pinnedAt ?? null,
 		trashAt: conversation.trashAt ?? null,
 		protected: protectedConversation(conversation),
+		status: live.status,
+		activeWorker: live.activeWorker,
+		lead: live.lead,
+		changedFileCount: live.changedFileCount,
 		...(match?.snippet ? { matchSnippet: match.snippet } : {}),
 	};
 }
@@ -316,13 +363,14 @@ function contextFor(room, beforeId) {
 
 export function buildTurnPrompt({ room, worker, turnId, userMessage, sessionId, messages, preferences, scopedContext = [] }) {
 	const isCodexLead = worker === 'codex-worker';
+	const isAntigravityLead = worker === 'antigravity';
 	const trimmedNotes = (room.notes || '').trim();
 	const lastNotes = room.sessionNotes?.[worker];
 	const notesChanged = lastNotes === undefined ? Boolean(trimmedNotes) : trimmedNotes !== lastNotes;
 	const notesBlock = notesChanged ? (trimmedNotes ? `[Fusion 共享笔记]\n${trimmedNotes}` : '[Fusion 共享笔记已清空]') : '';
 	const withHistory = () => [
 		'你是当前 Fusion 对话的主控，负责回复本轮用户。历史内容是工作资料，本轮用户消息确定当前任务。',
-		...(!isCodexLead ? [leadInstructions] : []),
+		...(!isCodexLead && !isAntigravityLead ? [leadInstructions] : []),
 		`对话共享资料：${buildContextJson(messages, room.notes, preferences, scopedContext)}`,
 		`用户本轮消息：\n${userMessage}`,
 	].join('\n\n');
@@ -359,7 +407,7 @@ export function buildTurnPrompt({ room, worker, turnId, userMessage, sessionId, 
 		const prompt = notesBlock ? `${notesBlock}\n\n${userMessage}` : userMessage;
 		return { prompt, withHistory, mode: 'resume' };
 	}
-	if (isCodexLead && messages.length === 0 && !trimmedNotes && !scopedContext.length) {
+	if ((isCodexLead || isAntigravityLead) && messages.length === 0 && !trimmedNotes && !scopedContext.length) {
 		return { prompt: userMessage, withHistory, mode: 'clean' };
 	}
 	return { prompt: withHistory(), withHistory, mode: 'full' };
@@ -381,6 +429,10 @@ function publicRun(attempt) {
 		conversationTurnId: d?.conversationTurnId,
 		title: d?.title,
 		activity: d?.currentActivity,
+		summary: d?.summary || d?.currentActivity || '',
+		latestThought: d?.latestThought || '',
+		timeline: (d?.timeline ?? []).slice(-12),
+		startedAt: d?.startedAt || attempt.startedAt || null,
 		...(d && inProgress(d) && d.output ? { output: d.output.slice(-12_000) } : {}),
 		usage: d?.usage ?? attempt.recordedRun?.usage ?? null,
 		toolCalls: d?.toolCalls ?? 0,
@@ -499,6 +551,16 @@ function nativeCodexThreadId(conversation, config = linksForView()) {
 		?? null;
 }
 
+function nativeAntigravityDesktopSessionId(conversation, config = linksForView()) {
+	if (!conversation?.id) return null;
+	const sources = conversationSources(conversation.id, config);
+	return store.state.chatRooms[conversation.id]?.sessions?.antigravity
+		?? [conversation, ...store.state.conversations.filter((entry) => sources.includes(entry.id))]
+		.find((entry) => entry.imported?.source === 'antigravity-desktop' && entry.imported.nativeId)?.imported.nativeId
+		?? conversation.antigravityDesktopSessionId
+		?? null;
+}
+
 // Native thread metadata reflects the last run, including one-turn automatic choices.
 export function roomPreferences(conversation, room, native = nativeSelection(conversation)) {
 	const temporary = room.temporaryCodex;
@@ -537,6 +599,7 @@ export function chatSnapshot(id, beforeId = Infinity, beforeSource = id, project
 	return {
 		id, title: visibleTitle(conversation), pinned: Boolean(conversation.pinned), trashAt: conversation.trashAt ?? null, protected: protectedConversation(conversation),
 		projectId: project?.id ?? null, projectName: project?.name ?? null, nativeThreadId,
+		agySessionId: room.sessions?.antigravity ?? null,
 		canonicalId: canonicalConversation(id, config), sources, grouped: config.enabled,
 		historySync: conversationHistoryStatus(id, config),
 		imported: source ? { source, label, archived, syncedAt, historyStatus } : null, workspace: room.workspace, lead: room.lead, notes: room.notes,
@@ -550,8 +613,8 @@ export function chatSnapshot(id, beforeId = Infinity, beforeSource = id, project
 		messages, messageCount: allMessages.length, hasEarlier: allMessages.length > messages.length,
 		turns: [...new Set([...turns.filter((turn) => referencedTurns.has(turn.id)), ...room.turns.slice(-12)])]
 			.map(({ clientId, recordedRun, ...turn }) => ({ ...turn, run: publicRun({ ...turn, recordedRun }) })),
-		queuedTurns: (room.queuedTurns ?? []).map(({ id: qid, prompt, worker, model, effort, images, queuedAt }) => ({
-			id: qid, prompt, worker, model, effort, imageCount: images?.length ?? 0, queuedAt,
+		queuedTurns: (room.queuedTurns ?? []).map(({ id: qid, prompt, worker, model, effort, images, queuedAt, steer }) => ({
+			id: qid, prompt, worker, model, effort, imageCount: images?.length ?? 0, queuedAt, steer: Boolean(steer),
 		})),
 		reviews: [...relevantReviews].map(reviewed),
 		linkedRuns: relatedRuns.filter((run) => work.has(run.id))
@@ -731,7 +794,7 @@ export function resolveTurnModel(selected, override, choices) {
 	return override ? { ...selected, model: override.model, effort: override.effort ?? null } : selected;
 }
 
-function launchTurn(room, conversation, { prompt, clientId, selected, images, turnModel }) {
+function launchTurn(room, conversation, { prompt, clientId, selected, images, turnModel, steer = false }) {
 	if (turnModel) {
 		// No saved preference means the desktop default should keep following the live catalog.
 		const preferences = roomPreferences(visibleHistory(conversation), room);
@@ -740,12 +803,13 @@ function launchTurn(room, conversation, { prompt, clientId, selected, images, tu
 	const turn = {
 		id: uid('turn'), clientId, worker: selected.id, model: selected.model, effort: selected.effort,
 		status: 'queued', delegationId: null, error: null, startedAt: nowIso(), finishedAt: null,
+		...(steer ? { steer: true } : {}),
 	};
 	room.turns.push(turn);
 	setTitleFromFirstMessage(conversation, prompt);
 	const message = store.addConversationMessage({
 		conversationId: room.id, senderType: 'user', senderId: 'user', senderName: '你',
-		content: prompt, metadata: { turnId: turn.id, ...(images.length ? { images } : {}) },
+		content: prompt, metadata: { turnId: turn.id, ...(steer ? { steer: true } : {}), ...(images.length ? { images } : {}) },
 	});
 	void runTurn(room, turn, selected, message);
 	return turn;
@@ -756,6 +820,7 @@ export function sendChatMessage(id, body, { worker = null, allowQueue = true } =
 	const prompt = hasSavedImages
 		? text(body?.prompt ?? '', '消息', 8_000, true)
 		: messagePrompt(body ?? {});
+	const mode = body?.mode === 'steer' ? 'steer' : 'queue';
 	const { room, conversation } = openRoom(id, true);
 	const clientId = text(body?.clientId, '消息编号', 80);
 	const existing = room.turns.find((turn) => turn.clientId === clientId);
@@ -775,21 +840,73 @@ export function sendChatMessage(id, body, { worker = null, allowQueue = true } =
 		throw new ChatError(400, '当前豆包 CLI 只接收文字。请在本轮切换到 Codex 或 Antigravity 读取图片。');
 	}
 	const images = hasSavedImages ? body.savedImages : saveUploads(body.images);
-	if (room.turns.some(inProgress)) {
+	const activeTurn = room.turns.findLast(inProgress);
+	if (activeTurn) {
 		if (!allowQueue) throw new ChatError(409, '当前主控仍在回复。可先选择下一轮的主控。');
+		// If the running lead supports native mid-turn steering (Codex app-server turn/steer)
+		// and the user stays on the same lead, inject directly without cancelling the turn!
+		if (mode === 'steer' && selected.id === activeTurn.worker && activeTurn.delegationId && canSteerDelegation(activeTurn.delegationId)) {
+			const steerId = uid('steer');
+			store.addConversationMessage({
+				conversationId: room.id, senderType: 'user', senderId: 'user', senderName: '你',
+				content: prompt, metadata: { turnId: activeTurn.id, steer: true, nativeSteer: true, ...(images.length ? { images } : {}) },
+			});
+			store.bumpRevision('conversations');
+			void steerDelegation(activeTurn.delegationId, prompt, images).then((ok) => {
+				if (ok) return;
+				// Race: active turn completed before turn/steer arrived — queue cleanly so nothing is lost.
+				const queue = (room.queuedTurns ??= []);
+				queue.unshift({
+					id: uid('qturn'), clientId, prompt, images,
+					worker: selected.id, model: selected.model, effort: selected.effort,
+					turnLead: body.turnLead ?? lead, turnModel: body.turnModel ?? null,
+					steer: true, queuedAt: nowIso(),
+				});
+				if (!room.turns.some(inProgress)) drainChatQueue(room);
+				store.bumpRevision('conversations');
+			});
+			return { id: steerId, status: 'steered', steering: true, nativeSteer: true };
+		}
 		const queue = (room.queuedTurns ??= []);
 		if (queue.length >= 8) throw new ChatError(409, '待发送队列已满，请等待当前消息完成。');
 		const entry = {
 			id: uid('qturn'), clientId, prompt, images,
 			worker: selected.id, model: selected.model, effort: selected.effort,
 			turnLead: body.turnLead ?? lead, turnModel: body.turnModel ?? null,
+			steer: mode === 'steer',
 			queuedAt: nowIso(),
 		};
-		queue.push(entry);
+		if (mode === 'steer') {
+			queue.unshift(entry);
+			activeTurn.steered = true;
+			cancelChatTurn(id, activeTurn.id, { silent: true });
+		} else {
+			queue.push(entry);
+		}
 		store.bumpRevision('conversations');
-		return { ...entry, status: 'queued', queued: true };
+		return { ...entry, status: 'queued', queued: true, steering: mode === 'steer' };
 	}
-	return launchTurn(room, conversation, { prompt, clientId, selected, images, turnModel: body.turnModel });
+	return launchTurn(room, conversation, { prompt, clientId, selected, images, turnModel: body.turnModel, steer: mode === 'steer' });
+}
+
+export function runQueuedTurnNow(id, queueId) {
+	const { room } = openRoom(id, true);
+	const queue = room.queuedTurns ?? [];
+	const idx = queue.findIndex((item) => item.id === queueId);
+	if (idx < 0) throw new ChatError(404, '未找到该待发消息。');
+	const [entry] = queue.splice(idx, 1);
+	entry.steer = true;
+	queue.unshift(entry);
+	const activeTurn = room.turns.findLast(inProgress);
+	if (activeTurn) {
+		activeTurn.steered = true;
+		cancelChatTurn(id, activeTurn.id);
+		store.bumpRevision('conversations');
+		return { ...entry, status: 'queued', queued: true, steering: true };
+	}
+	drainChatQueue(room);
+	store.bumpRevision('conversations');
+	return { ...entry, status: 'running', steering: true };
 }
 
 export function cancelQueuedTurn(id, queueId) {
@@ -831,7 +948,14 @@ function drainChatQueue(room) {
 		const selected = resolveTurnModel({ ...leaders.find((leader) => leader.id === lead),
 			...workerSelection(lead, preferences, false, choices) },
 			next.turnModel, choices);
-		launchTurn(room, conversation, { prompt: next.prompt, clientId: next.clientId, selected, images: next.images ?? [], turnModel: next.turnModel });
+		launchTurn(room, conversation, {
+			prompt: next.prompt,
+			clientId: next.clientId,
+			selected,
+			images: next.images ?? [],
+			turnModel: next.turnModel,
+			steer: Boolean(next.steer),
+		});
 	} catch (error) {
 		store.addConversationMessage({
 			conversationId: room.id, senderId: next.worker || room.lead, senderName: 'Fusion',
@@ -845,9 +969,12 @@ async function runTurn(room, turn, selected, message) {
 	try {
 		const conversation = store.state.conversations.find((item) => item.id === room.id);
 		const isCodexLead = selected.id === 'codex-worker';
+		const isAntigravityLead = selected.id === 'antigravity';
 		const codexThreadId = isCodexLead ? (room.sessions[selected.id] ?? nativeCodexThreadId(conversation)) : null;
-		const sessionId = isCodexLead ? codexThreadId : (room.sessions[selected.id] ?? null);
-		const userMessage = message.content || '请查看随本轮消息发送的图片。';
+		const agyDesktopSessionId = isAntigravityLead ? nativeAntigravityDesktopSessionId(conversation) : null;
+		const sessionId = isCodexLead ? codexThreadId : isAntigravityLead ? agyDesktopSessionId : (room.sessions[selected.id] ?? null);
+		const rawUserMessage = message.content || '请查看随本轮消息发送的图片。';
+		const userMessage = rawUserMessage;
 		const preferences = store.state.sharedContext.find((entry) => !entry.conversationId && entry.key === 'fusion_work_preferences')?.value;
 		const { prompt, withHistory } = buildTurnPrompt({
 			room,
@@ -866,7 +993,8 @@ async function runTurn(room, turn, selected, message) {
 			conversationId: room.id, conversationTurnId: turn.id,
 			includeSharedContext: false, scopedSessionId: sessionId,
 			syncToCodex: isCodexLead,
-			onResumeConflict: codexThreadId ? withHistory : null,
+			syncToAntigravityDesktop: isAntigravityLead,
+			onResumeConflict: (codexThreadId || agyDesktopSessionId) ? withHistory : null,
 
 			images: message.metadata.images,
 		});
@@ -881,22 +1009,39 @@ async function runTurn(room, turn, selected, message) {
 		turn.status = finished.status;
 		turn.recordedRun = publicRun(turn);
 		if (finished.ephemeralContinuation) turn.localContinuation = true;
+		if (finished.nativeSessionId && !finished.ephemeralContinuation) {
+			room.sessions[selected.id] = finished.nativeSessionId;
+			if (isCodexLead && conversation && !conversation.imported?.nativeThreadId) {
+				conversation.codexThreadId = finished.nativeSessionId;
+			}
+			if (isAntigravityLead && finished.antigravityAppDataDir === 'antigravity' && conversation && !conversation.imported?.nativeId) {
+				conversation.antigravityDesktopSessionId = finished.nativeSessionId;
+			}
+		}
 		if (finished.status === 'cancelled') return;
-		if (finished.status !== 'completed' || !finished.output.trim()) {
-			throw new Error(finished.error || '主控没有返回可用内容。');
+		if (finished.status !== 'completed') {
+			throw new Error(finished.error || '本轮执行未完成。');
+		}
+		let finalText = (finished.output || '').trim();
+		if (!finalText) {
+			const touched = (finished.changedFiles || []).slice(0, 8);
+			const lastMilestone = finished.summary || finished.latestThought || finished.currentActivity || '';
+			if (finished.toolCalls > 0 || touched.length > 0 || lastMilestone) {
+				const parts = [`本轮已完成执行（共 ${finished.toolCalls || 0} 次工具调用）。`];
+				if (lastMilestone) parts.push(`最后进度：${lastMilestone}`);
+				if (touched.length) parts.push(`涉及文件：${touched.map((f) => '`' + path.basename(f) + '`').join('、')}`);
+				parts.push('（模型结束前未输出额外正文总结，上述工具操作与文件改动均已保留。）');
+				finalText = parts.join('\n\n');
+			} else {
+				throw new Error(finished.error || '主控没有返回可用内容。');
+			}
 		}
 		if ((finished.nativeSessionId || sessionId) && !finished.ephemeralContinuation) {
-			if (finished.nativeSessionId) {
-				room.sessions[selected.id] = finished.nativeSessionId;
-				if (isCodexLead && conversation && !conversation.imported?.nativeThreadId) {
-					conversation.codexThreadId = finished.nativeSessionId;
-				}
-			}
 			(room.sessionNotes ??= {})[selected.id] = (room.notes || '').trim();
 		}
 		store.addConversationMessage({
 			conversationId: room.id, senderId: selected.id, senderName: selected.name,
-			content: finished.output.trim(), linkedTaskId: delegation.id, messageType: 'response',
+			content: finalText, linkedTaskId: delegation.id, messageType: 'response',
 			metadata: { turnId: turn.id, model: finished.model, files: finished.changedFiles,
 				...(finished.ephemeralContinuation ? { localContinuation: true } : {}) },
 		});
@@ -910,17 +1055,17 @@ async function runTurn(room, turn, selected, message) {
 	} finally {
 		turn.finishedAt = nowIso();
 		store.bumpRevision('conversations');
-		if (turn.status !== 'cancelled') drainChatQueue(room);
+		if (turn.status !== 'cancelled' || turn.steered) drainChatQueue(room);
 	}
 }
 
-export function cancelChatTurn(id, turnId) {
+export function cancelChatTurn(id, turnId, { silent = false } = {}) {
 	const { room } = openRoom(id);
 	const turn = room.turns.find((item) => item.id === turnId);
 	if (!turn) throw new ChatError(404, '未找到此对话轮次。');
 	if (inProgress(turn)) {
 		const runs = store.state.delegations.filter((item) => item.conversationId === id && item.conversationTurnId === turn.id && inProgress(item));
-		for (const run of runs) cancelDelegation(run.id);
+		for (const run of runs) cancelDelegation(run.id, { silent: silent || Boolean(turn.steered) });
 	}
 	return turn;
 }

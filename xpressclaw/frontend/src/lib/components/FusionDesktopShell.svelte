@@ -3,46 +3,79 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import {
-		Activity, Archive, CalendarClock, ChevronDown, Cpu, FolderOpen, ListTodo, MessageSquare, Monitor, Moon,
-		PanelLeft, Pin, Plus, Puzzle, Search, Settings2, Sun, Terminal, Waypoints, X,
+		Activity, Archive, CalendarClock, ChevronDown, Command, Cpu, Download, FolderOpen, Layers, ListTodo,
+		PanelLeft, Pencil, Pin, PinOff, Plus, Puzzle, Search, Settings2, Terminal, Trash2, Waypoints, X,
 	} from '@lucide/svelte';
-	import { getThemePreference, setThemePreference, type ThemePreference } from '$lib/theme';
+	import { isNativeMacOSApp, postNativeWindowMessage } from '$lib/theme';
 	import { subscribeLiveUpdates } from '$lib/liveUpdates';
 	import '$lib/fusion-desktop.css';
 	import FusionQuota from './FusionQuota.svelte';
+	import FusionThemePicker from './FusionThemePicker.svelte';
+	import FusionCommandPalette from './FusionCommandPalette.svelte';
+	import FusionLogo from './FusionLogo.svelte';
 
-	type Session = { id: string; title: string; updatedAt: string; source: string | null; projectId: string | null; projectName: string | null; pinned?: boolean; matchSnippet?: string };
+	type Session = {
+		id: string;
+		title: string;
+		updatedAt: string;
+		source: string | null;
+		projectId: string | null;
+		projectName: string | null;
+		pinned?: boolean;
+		matchSnippet?: string;
+		status?: 'running' | 'queued' | 'reviewing' | 'failed' | 'idle';
+		activeWorker?: string | null;
+		lead?: string | null;
+		changedFileCount?: number;
+	};
+
+	const COLLAPSED_STORAGE_KEY = 'fusion.collapsedProjects';
+
 	let { children }: { children: Snippet } = $props();
-	const routes = [
+
+	const workspaceLinks = [
 		{ href: '/projects', label: '项目', icon: FolderOpen },
 		{ href: '/plugins', label: '插件', icon: Puzzle },
-		{ href: '/history', label: '对话历史', icon: Archive },
 		{ href: '/schedules', label: '定时任务', icon: CalendarClock },
-	];
-	const tools = [
+		{ href: '/workflows', label: '工作流', icon: Waypoints },
+		{ href: '/history', label: '对话历史', icon: Archive },
 		{ href: '/dashboard', label: '控制面板', icon: Activity },
 		{ href: '/models', label: '扩展模型', icon: Cpu },
 		{ href: '/workbench', label: 'Codex 工作台', icon: Terminal },
 		{ href: '/tasks', label: '任务记录', icon: ListTodo },
-		{ href: '/workflows', label: '工作流', icon: Waypoints },
+		{ href: '/history?view=trash', label: '已移除', icon: Archive },
 	];
+
 	const sourceNames: Record<string, string> = {
-		codex: 'Codex', 'claude-code': 'Claude Code', 'antigravity-desktop': 'Antigravity', 'antigravity-cli': 'Antigravity CLI', doubao: '豆包 CLI',
+		codex: 'Codex',
+		'claude-code': 'Claude Code',
+		'antigravity-desktop': 'Antigravity',
+		'antigravity-cli': 'Antigravity CLI',
+		doubao: '豆包 CLI',
 	};
+
 	let sessions = $state<Session[]>([]);
-	let sessionLimit = $state(28), moreSessions = $state(false);
+	let sessionLimit = $state(36);
+	let moreSessions = $state(false);
 	let query = $state('');
 	let loading = $state(true);
-	let connected = $state(false), release = $state('');
+	let connected = $state(false);
+	let release = $state('');
 	let sidebar = $state(false);
 	let narrow = $state(false);
-	let appearance = $state<ThemePreference>('system');
+	let nativeMacOS = $state(false);
+	let paletteOpen = $state(false);
+	let collapsed = $state<Record<string, boolean>>({});
+	let contextMenu = $state<{ session: Session; x: number; y: number } | null>(null);
+	let contextBusy = $state(false);
 	let searchInput = $state<HTMLInputElement>();
+	let quotaRef = $state<ReturnType<typeof FusionQuota>>();
 	let generation = 0;
 	let searchDelay: ReturnType<typeof setTimeout>;
 	let activePath = $derived($page.url.pathname);
 	let activeSection = $derived($page.url.searchParams.get('view') === 'trash' ? '/history?view=trash' : activePath);
 	const draftHref = '/conversations/new';
+
 	const groups = $derived.by(() => {
 		if (query.trim()) {
 			return sessions.length ? [{ id: '__search__', name: '', entries: sessions }] : [];
@@ -59,6 +92,58 @@
 		}
 		return [...categorized.values()];
 	});
+
+	function loadCollapsed() {
+		try {
+			const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+			if (raw) {
+				const parsed = JSON.parse(raw);
+				if (parsed && typeof parsed === 'object') collapsed = parsed;
+			}
+		} catch {}
+	}
+
+	function toggleProjectGroup(id: string) {
+		const next = { ...collapsed, [id]: !collapsed[id] };
+		collapsed = next;
+		try {
+			localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(next));
+		} catch {}
+	}
+
+	function relativeTime(iso?: string): string {
+		if (!iso) return '';
+		const diffSec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+		if (Number.isNaN(diffSec)) return '';
+		if (diffSec < 60) return '刚刚';
+		if (diffSec < 3600) return Math.floor(diffSec / 60) + 'm';
+		if (diffSec < 86400) return Math.floor(diffSec / 3600) + 'h';
+		if (diffSec < 86400 * 30) return Math.floor(diffSec / 86400) + 'd';
+		return '';
+	}
+
+	function providerKey(entry: Session): string {
+		if (entry.activeWorker) return entry.activeWorker;
+		if (entry.source === 'codex') return 'codex-orchestrator';
+		if (entry.source === 'doubao') return 'deepseek-v4-1-flash';
+		if (entry.source === 'claude-code') return 'claude-code';
+		if (entry.source) return 'antigravity';
+		if (entry.lead) return entry.lead;
+		return '';
+	}
+
+	function startNativeDrag(event: MouseEvent) {
+		if (event.button !== 0) return;
+		const target = event.target as HTMLElement | null;
+		if (target?.closest('button, a, input, select, summary, [role="button"]')) return;
+		postNativeWindowMessage({ action: 'drag' });
+	}
+
+	function handleNativeDoubleClick(event: MouseEvent) {
+		const target = event.target as HTMLElement | null;
+		if (target?.closest('button, a, input, select, summary, [role="button"]')) return;
+		postNativeWindowMessage({ action: 'zoom' });
+	}
 
 	async function refresh() {
 		const id = ++generation;
@@ -80,10 +165,11 @@
 	}
 
 	onMount(() => {
-		void fetch('/api/health', { cache: 'no-store' }).then(r => r.json()).then(info => {
+		nativeMacOS = isNativeMacOSApp();
+		loadCollapsed();
+		void fetch('/api/health', { cache: 'no-store' }).then((r) => r.json()).then((info) => {
 			if (info.release && info.version) release = info.release + ' ' + info.version;
 		}).catch(() => {});
-		appearance = getThemePreference();
 		const media = matchMedia('(max-width: 799px)');
 		function adapt() {
 			narrow = media.matches;
@@ -91,10 +177,13 @@
 		}
 		adapt();
 		media.addEventListener('change', adapt);
+		const onPaletteEvent = () => { paletteOpen = !paletteOpen; };
+		window.addEventListener('fusion:command-palette', onPaletteEvent);
 		void refresh();
-		const unsubscribe = subscribeLiveUpdates(['conversations', 'projects'], refresh, { fallbackIntervalMs: 4_000 });
+		const unsubscribe = subscribeLiveUpdates(['conversations', 'projects', 'tasks'], refresh, { fallbackIntervalMs: 4_000 });
 		return () => {
 			media.removeEventListener('change', adapt);
+			window.removeEventListener('fusion:command-palette', onPaletteEvent);
 			unsubscribe();
 			clearTimeout(searchDelay);
 			generation++;
@@ -103,23 +192,98 @@
 
 	function search() {
 		clearTimeout(searchDelay);
-		sessionLimit = 28;
+		sessionLimit = 36;
 		loading = true;
 		generation++;
 		searchDelay = setTimeout(() => void refresh(), 140);
 	}
 
 	function navigate() {
+		contextMenu = null;
 		if (narrow) sidebar = false;
 	}
 
-	async function newChat() {
+	function openSessionMenu(event: MouseEvent, session: Session) {
+		event.preventDefault();
+		event.stopPropagation();
+		const menuWidth = 188;
+		const menuHeight = 164;
+		const maxX = Math.max(8, window.innerWidth - menuWidth - 8);
+		const maxY = Math.max(8, window.innerHeight - menuHeight - 8);
+		contextMenu = {
+			session,
+			x: Math.min(Math.max(8, event.clientX), maxX),
+			y: Math.min(Math.max(8, event.clientY), maxY),
+		};
+	}
+
+	function closeSessionMenu() {
+		contextMenu = null;
+	}
+
+	async function togglePinSession(session: Session) {
+		if (contextBusy) return;
+		contextBusy = true;
+		closeSessionMenu();
+		try {
+			await fetch('/api/fusion/chats/' + encodeURIComponent(session.id), {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ pinned: !session.pinned }),
+			});
+			await refresh();
+		} catch {} finally {
+			contextBusy = false;
+		}
+	}
+
+	async function renameSession(session: Session) {
+		if (contextBusy) return;
+		closeSessionMenu();
+		const next = window.prompt('重命名对话', session.title)?.trim();
+		if (!next || next === session.title) return;
+		contextBusy = true;
+		try {
+			await fetch('/api/fusion/chats/' + encodeURIComponent(session.id), {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ title: next }),
+			});
+			await refresh();
+		} catch {} finally {
+			contextBusy = false;
+		}
+	}
+
+	async function removeSession(session: Session) {
+		if (contextBusy) return;
+		closeSessionMenu();
+		if (!window.confirm(`将「${session.title}」移到已移除对话？之后可以恢复。`)) return;
+		contextBusy = true;
+		try {
+			await fetch('/api/fusion/chats/' + encodeURIComponent(session.id), { method: 'DELETE' });
+			if (activePath === '/conversations/' + encodeURIComponent(session.id)) {
+				await goto(draftHref);
+			}
+			await refresh();
+		} catch {} finally {
+			contextBusy = false;
+		}
+	}
+
+	function suppressWebLinkMenu(event: MouseEvent) {
+		event.preventDefault();
+	}
+
+	async function newChat(projectId?: string) {
 		if (query) { query = ''; search(); }
 		navigate();
-		if (activePath === draftHref) {
-			await tick();
-			document.querySelector<HTMLTextAreaElement>('.fusion-composer textarea')?.focus();
+		const target = projectId ? draftHref + '?project=' + encodeURIComponent(projectId) : draftHref;
+		if (activePath !== draftHref || projectId) {
+			await goto(target);
 		}
+		await tick();
+		document.querySelector<HTMLTextAreaElement>('.fusion-composer textarea')?.focus();
 	}
 
 	async function focusSearch() {
@@ -129,26 +293,26 @@
 	}
 
 	function shortcuts(event: KeyboardEvent) {
+		if (event.key === 'Escape' && contextMenu) {
+			contextMenu = null;
+			return;
+		}
 		if (!(event.metaKey || event.ctrlKey) || event.altKey || event.isComposing) return;
 		const key = event.key.toLowerCase();
 		if (key === 'k' && !event.shiftKey) {
 			event.preventDefault();
 			void focusSearch();
+		} else if ((key === 'k' && event.shiftKey) || (key === 'p' && !event.shiftKey)) {
+			event.preventDefault();
+			paletteOpen = !paletteOpen;
 		} else if (key === 'o' && event.shiftKey) {
 			event.preventDefault();
-			void goto(draftHref).then(() => newChat());
+			void newChat();
 		} else if (event.key === '\\' && !event.shiftKey) {
 			event.preventDefault();
 			sidebar = !sidebar;
 		}
 	}
-
-	function cycleTheme() {
-		appearance = appearance === 'system' ? 'light' : appearance === 'light' ? 'dark' : 'system';
-		setThemePreference(appearance);
-	}
-
-	const themeNames = { system: '跟随系统', light: '浅色', dark: '深色' };
 </script>
 
 <svelte:window onkeydown={shortcuts} />
@@ -156,63 +320,143 @@
 <div class="fusion-desktop" class:fusion-sidebar-open={sidebar}>
 	{#if !sidebar}
 		<div class="fusion-rail">
-			<button type="button" class="fusion-icon-button" onclick={() => (sidebar = true)} aria-label="打开会话侧栏" title="打开会话侧栏"><PanelLeft size={18} /></button>
-			<a class="fusion-icon-button" href={draftHref} onclick={() => void newChat()} aria-label="新建对话" title="新建对话"><Plus size={19} /></a>
+			<button type="button" class="fusion-icon-button" onclick={() => (sidebar = true)} aria-label="打开会话侧栏" title="打开会话侧栏 (⌘\)">
+				<PanelLeft size={16} strokeWidth={1.8} />
+			</button>
+			<a class="fusion-icon-button" href={draftHref} onclick={(e) => { e.preventDefault(); void newChat(); }} aria-label="新建对话" title="新建对话 (⌘⇧O)">
+				<Plus size={17} strokeWidth={1.9} />
+			</a>
+			<button type="button" class="fusion-icon-button" onclick={() => (paletteOpen = true)} aria-label="命令面板" title="命令面板 (⌘P)">
+				<Command size={15} strokeWidth={1.8} />
+			</button>
 		</div>
 	{/if}
+
 	{#if sidebar}
 		{#if narrow}<button type="button" class="fusion-nav-scrim" aria-label="关闭会话侧栏" onclick={() => (sidebar = false)}></button>{/if}
 		<aside class="fusion-sidebar" aria-label="Fusion 导航">
-			<div class="fusion-brand-row">
-				<a class="fusion-brand" href="/projects" onclick={navigate}>
-					<span class="fusion-mark" aria-hidden="true"></span>Fusion
-				</a>
-				<button type="button" class="fusion-icon-button" onclick={() => (sidebar = false)} aria-label="收起会话侧栏" title="收起会话侧栏"><PanelLeft size={17} /></button>
-			</div>
-			<a class="fusion-new" href={draftHref} aria-current={activePath === draftHref ? 'page' : undefined} onclick={() => void newChat()}>
-				<Plus size={16} strokeWidth={1.9} />新建对话
-			</a>
-			<div class="fusion-search">
-				<Search size={15} />
-				<input type="search" bind:this={searchInput} bind:value={query} oninput={search} aria-label="搜索会话" placeholder="搜索标题、项目或消息" />
-				{#if query}<button type="button" class="fusion-clear" aria-label="清除搜索" onclick={() => { query = ''; search(); searchInput?.focus(); }}><X size={14} /></button>{:else}<kbd>⌘K</kbd>{/if}
-			</div>
-			<nav class="fusion-section-links" aria-label="主要导航">
-				{#each routes as route (route.href)}
-					<a class="fusion-nav-item" href={route.href} aria-current={activeSection === route.href ? 'page' : undefined} onclick={navigate}>
-						<route.icon size={16} strokeWidth={1.75} />{route.label}
+			<!-- Unified 44px top header aligned cleanly with macOS traffic lights -->
+			<div class="fusion-sidebar-top" role="presentation" onmousedown={startNativeDrag} ondblclick={handleNativeDoubleClick}>
+				{#if !nativeMacOS}
+					<a class="fusion-brand" href="/projects" onclick={navigate} oncontextmenu={suppressWebLinkMenu}>
+						<FusionLogo size={21} />Fusion
 					</a>
-				{/each}
-			</nav>
+				{/if}
+				<div class="fusion-sidebar-top-actions">
+					<button type="button" class="fusion-icon-button" onclick={() => (paletteOpen = true)} aria-label="命令面板" title="命令面板 · 切换主题与页面 (⌘P)">
+						<Command size={14} strokeWidth={1.85} />
+					</button>
+					<button type="button" class="fusion-icon-button" onclick={() => (sidebar = false)} aria-label="收起会话侧栏" title="收起会话侧栏 (⌘\)">
+						<PanelLeft size={15} strokeWidth={1.8} />
+					</button>
+				</div>
+			</div>
+
+			<div class="fusion-sidebar-controls">
+				<a class="fusion-new" href={draftHref} aria-current={activePath === draftHref ? 'page' : undefined}
+					onclick={(e) => { e.preventDefault(); void newChat(); }} oncontextmenu={suppressWebLinkMenu}>
+					<Plus size={15} strokeWidth={2} />
+					<span>新建对话</span>
+					<kbd>⌘⇧O</kbd>
+				</a>
+
+				<div class="fusion-search">
+					<Search size={13.5} strokeWidth={1.9} />
+					<input type="search" bind:this={searchInput} bind:value={query} oninput={search} aria-label="搜索会话" placeholder="搜索标题、项目或消息" />
+					{#if query}
+						<button type="button" class="fusion-clear" aria-label="清除搜索" onclick={() => { query = ''; search(); searchInput?.focus(); }}>
+							<X size={13} />
+						</button>
+					{:else}
+						<kbd>⌘K</kbd>
+					{/if}
+				</div>
+			</div>
+
 			<div class="fusion-sessions">
-				<h2>{query.trim() ? '搜索结果' : '最近对话'}</h2>
+				<div class="fusion-sessions-head">
+					<h2>{query.trim() ? '搜索结果' : '线程'}</h2>
+				</div>
 				{#if !sessions.length}
 					<p class="fusion-nav-note">{loading ? '正在读取…' : !connected ? '暂时无法读取会话' : query.trim() ? '没有找到匹配的会话' : '暂无会话'}</p>
 				{/if}
 				<nav class="fusion-session-list" aria-label="会话列表">
 					{#each groups as group (group.id)}
+						{@const isFolded = !query.trim() && group.id !== '__pinned__' && Boolean(collapsed[group.id])}
 						{#if group.id === '__pinned__'}
-							<div class="fusion-project-label fusion-pinned-label">{group.name}</div>
+							<div class="fusion-pinned-label">{group.name}</div>
 						{:else if group.id !== '__search__'}
-							<a class="fusion-project-label" href={'/projects?project=' + encodeURIComponent(group.id)} onclick={navigate}>{group.name}</a>
-						{/if}
-						{#each group.entries as entry (entry.id)}
-						{@const href = '/conversations/' + encodeURIComponent(entry.id)}
-						<a class="fusion-session" class:fusion-session-rich={Boolean(entry.matchSnippet)} href={href} aria-current={activePath === href ? 'page' : undefined} onclick={navigate}
-							title={sourceNames[entry.source ?? ''] ? entry.title + ' · ' + sourceNames[entry.source ?? ''] : entry.title}>
-							{#if entry.source}
-									<i class="fusion-provider-dot" data-provider={entry.source === 'codex' ? 'codex-orchestrator' : entry.source === 'doubao' ? 'deepseek-v4-1-flash' : entry.source === 'claude-code' ? 'claude-code' : 'antigravity'} aria-label={sourceNames[entry.source]}></i>
-							{:else}
-								<MessageSquare size={13} strokeWidth={1.65} />
-							{/if}
-							<div class="fusion-session-copy">
-								<span>{entry.title}</span>
-								{#if entry.matchSnippet}<small class="fusion-session-snippet">{entry.matchSnippet}</small>{/if}
+							<div class="fusion-group-row">
+								<button
+									type="button"
+									class="fusion-group-toggle"
+									class:collapsed={isFolded}
+									aria-expanded={!isFolded}
+									onclick={() => toggleProjectGroup(group.id)}
+								>
+									<ChevronDown size={13} strokeWidth={2} />
+									<span>{group.name}</span>
+								</button>
+								{#if group.id !== 'unassigned'}
+									<button
+										type="button"
+										class="fusion-group-add"
+										title={'在 ' + group.name + ' 新建对话'}
+										aria-label={'在 ' + group.name + ' 新建对话'}
+										onclick={() => void newChat(group.id)}
+									>
+										<Plus size={13} strokeWidth={2} />
+									</button>
+								{/if}
 							</div>
-							{#if entry.pinned}<Pin size={11} class="shrink-0 opacity-65" aria-label="已置顶" />{/if}
-						</a>
-						{/each}
+						{/if}
+
+						{#if !isFolded}
+							{#each group.entries as entry (entry.id)}
+								{@const href = '/conversations/' + encodeURIComponent(entry.id)}
+								{@const running = entry.status === 'running' || entry.status === 'reviewing'}
+								{@const queued = entry.status === 'queued'}
+								{@const failed = entry.status === 'failed'}
+								{@const provider = providerKey(entry)}
+								<a
+									class="fusion-session"
+									class:fusion-session-rich={Boolean(entry.matchSnippet)}
+									href={href}
+									aria-current={activePath === href ? 'page' : undefined}
+									onclick={navigate}
+									oncontextmenu={(e) => openSessionMenu(e, entry)}
+									title={sourceNames[entry.source ?? ''] ? entry.title + ' · ' + sourceNames[entry.source ?? ''] : entry.title}
+								>
+									{#if running}
+										<i class="fusion-status-dot running" aria-label="执行中"></i>
+									{:else if queued}
+										<i class="fusion-status-dot queued" aria-label="排队中"></i>
+									{:else if failed}
+										<i class="fusion-status-dot failed" aria-label="最近失败"></i>
+									{:else if provider}
+										<i class="fusion-provider-dot" data-provider={provider} aria-hidden="true"></i>
+									{:else}
+										<i class="fusion-status-dot" aria-hidden="true"></i>
+									{/if}
+									<div class="fusion-session-copy">
+										<span class="fusion-session-title">{entry.title}</span>
+										{#if entry.matchSnippet}<small class="fusion-session-snippet">{entry.matchSnippet}</small>{/if}
+									</div>
+									<span class="fusion-session-meta">
+										{#if running}
+											<span class="fusion-session-files">运行中</span>
+										{:else if entry.changedFileCount && entry.changedFileCount > 0}
+											<span class="fusion-session-files" title={'改动 ' + entry.changedFileCount + ' 个文件'}>{entry.changedFileCount}f</span>
+										{:else if !entry.matchSnippet}
+											{relativeTime(entry.updatedAt)}
+										{/if}
+										{#if entry.pinned}<Pin size={11} class="shrink-0 opacity-70" aria-label="已置顶" />{/if}
+									</span>
+								</a>
+							{/each}
+						{/if}
 					{/each}
+
 					{#if moreSessions && sessionLimit < 1000}
 						<button type="button" class="fusion-session" disabled={loading} onclick={() => {
 							sessionLimit = Math.min(1000, sessionLimit + 40);
@@ -222,42 +466,72 @@
 					{/if}
 				</nav>
 			</div>
+
 			<div class="fusion-sidebar-footer">
-				<FusionQuota sidebar />
 				<details>
-					<summary class="fusion-nav-item"><Settings2 size={16} strokeWidth={1.75} /><span>工作区工具</span><ChevronDown size={13} class="ml-auto" /></summary>
+					<summary class="fusion-nav-item">
+						<Layers size={14.5} strokeWidth={1.8} />
+						<span>工作区与工具</span>
+						<ChevronDown size={13} class="ml-auto opacity-65" />
+					</summary>
 					<nav class="fusion-tool-links" aria-label="工作区工具">
-						{#each tools as tool (tool.href)}
-							<a class="fusion-nav-item" href={tool.href} onclick={navigate}><tool.icon size={14} strokeWidth={1.75} />{tool.label}</a>
+						{#each workspaceLinks as link (link.href)}
+							<a class="fusion-nav-item" href={link.href} aria-current={activeSection === link.href ? 'page' : undefined} onclick={navigate} oncontextmenu={suppressWebLinkMenu}>
+								<link.icon size={13.5} strokeWidth={1.8} />
+								<span class="truncate">{link.label}</span>
+							</a>
 						{/each}
-						<a class="fusion-nav-item" href="/history?view=trash" onclick={navigate}><Archive size={14} strokeWidth={1.75} />已移除对话</a>
 					</nav>
 				</details>
+
+				<FusionQuota bind:this={quotaRef} sidebar />
+
 				<div class="fusion-connection">
-					<span title={connected ? '本机已连接' : '正在连接本机'}><i class:online={connected}></i>{connected ? release || '本机已连接' : '连接中'}</span>
+					<span class="fusion-connection-status" title={connected ? '本机已连接' : '正在连接本机'}>
+						<i class:online={connected}></i>{connected ? release || '本机已连接' : '连接中'}
+					</span>
 					<div class="fusion-footer-actions">
-						<a class="fusion-icon-button" href="/settings" aria-label="设置" title="设置" onclick={navigate}><Settings2 size={15} /></a>
-						<button type="button" class="fusion-icon-button" onclick={cycleTheme} aria-label={'外观 · ' + themeNames[appearance]} title={'外观 · ' + themeNames[appearance]}>
-						{#if appearance === 'system'}<Monitor size={15} />{:else if appearance === 'light'}<Sun size={15} />{:else}<Moon size={15} />{/if}
-						</button>
+						<FusionThemePicker />
+						<a class="fusion-icon-button" href="/settings" aria-label="设置" title="设置" onclick={navigate} oncontextmenu={suppressWebLinkMenu}>
+							<Settings2 size={14.5} strokeWidth={1.8} />
+						</a>
 					</div>
 				</div>
 			</div>
 		</aside>
 	{/if}
+
+	{#if contextMenu}
+		{@const target = contextMenu.session}
+		<div class="fusion-context-backdrop" role="presentation" onclick={closeSessionMenu} oncontextmenu={(e) => { e.preventDefault(); closeSessionMenu(); }}></div>
+		<div class="fusion-context-menu" role="menu" aria-label="会话操作" style="left: {contextMenu.x}px; top: {contextMenu.y}px;">
+			<button type="button" class="fusion-context-item" role="menuitem" onclick={() => void togglePinSession(target)}>
+				{#if target.pinned}<PinOff size={14} /><span>取消置顶</span>{:else}<Pin size={14} /><span>置顶对话</span>{/if}
+			</button>
+			<button type="button" class="fusion-context-item" role="menuitem" onclick={() => void renameSession(target)}>
+				<Pencil size={14} /><span>重命名</span>
+			</button>
+			<a class="fusion-context-item" role="menuitem" href={'/api/fusion/chats/' + encodeURIComponent(target.id) + '/export'} download onclick={closeSessionMenu}>
+				<Download size={14} /><span>导出 Markdown</span>
+			</a>
+			<div class="fusion-context-sep" role="separator"></div>
+			<button type="button" class="fusion-context-item danger" role="menuitem" onclick={() => void removeSession(target)}>
+				<Trash2 size={14} /><span>移除对话</span>
+			</button>
+		</div>
+	{/if}
+
 	<main class="fusion-main">
 		<div class="fusion-view">
 			{@render children()}
 		</div>
 	</main>
-</div>
 
-<style>
-	.fusion-project-label { display: block; margin: 7px 9px 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 640; color: hsl(var(--muted-foreground)); }
-	.fusion-project-label:hover { color: hsl(var(--foreground)); }
-	.fusion-pinned-label:hover { color: hsl(var(--muted-foreground)); }
-	.fusion-session-rich { padding-block: 5px; align-items: flex-start; }
-	.fusion-session-rich > i, .fusion-session-rich > :global(svg) { margin-top: 4px; }
-	.fusion-session-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-	.fusion-session-snippet { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: hsl(var(--muted-foreground)); opacity: .82; }
-</style>
+	<FusionCommandPalette
+		bind:open={paletteOpen}
+		{sessions}
+		onNewChat={() => void newChat()}
+		onToggleSidebar={() => (sidebar = !sidebar)}
+		onOpenQuota={() => quotaRef?.open()}
+	/>
+</div>

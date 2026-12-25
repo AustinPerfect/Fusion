@@ -1,4 +1,4 @@
-# Fusion Saturn
+# Fusion Mars
 
 Fusion 是本机多模型协作工作台。一个任务只发一次，Codex、Antigravity 和豆包 CLI 的回复、命令和文件改动都能回到发起任务的对话。可以先接入 Codex，用熟悉的模型处理一个真实任务，再接入其他节点。
 
@@ -15,9 +15,9 @@ Fusion 是本机多模型协作工作台。一个任务只发一次，Codex、An
 
 ## 版本路线
 
-Earth → Mars → Jupiter → **Saturn**
+Earth → **Mars** → Jupiter → Saturn
 
-当前版本为 [Saturn 0.9.0](https://github.com/AustinPerfect/Fusion/releases/tag/saturn-0.9.0)。[查看与 Mars 0.8.4 的代码差异](https://github.com/AustinPerfect/Fusion/compare/mars-0.8.4...saturn-0.9.0)。
+当前版本为 [Mars 0.9.2](https://github.com/AustinPerfect/Fusion/releases/tag/mars-0.9.2)。[查看与 Saturn 0.9.0 的代码差异](https://github.com/AustinPerfect/Fusion/compare/saturn-0.9.0...mars-0.9.2)。
 
 ## 从普通对话开始
 

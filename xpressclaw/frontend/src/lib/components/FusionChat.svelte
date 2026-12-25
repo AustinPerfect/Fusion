@@ -3,8 +3,9 @@
 	import { onMount, tick, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
-	import { Activity, ArrowUp, CalendarClock, Check, ChevronDown, Copy, Cpu, Download, FolderOpen, Frame, GitBranch, GitFork, MoreHorizontal, PanelRight, Pencil, Pin, PinOff, Plus, RefreshCw, ShieldCheck, Square, Trash2, X } from '@lucide/svelte';
+	import { Activity, ArrowUp, Bug, CalendarClock, Check, ChevronDown, Copy, Cpu, Download, FolderOpen, Frame, GitBranch, GitFork, Globe, LayoutTemplate, MoreHorizontal, PanelRight, Pencil, Pin, PinOff, Plus, RefreshCw, ShieldCheck, Sparkles, Square, Trash2, X } from '@lucide/svelte';
 	import type { ConversationMessage, ImageAttachmentUpload } from '$lib/api';
+	import { postNativeWindowMessage } from '$lib/theme';
 	import { imageDataUrl } from '$lib/imageAttachments';
 	import { clearComposerDraft, loadComposerDraft, loadComposerTarget, saveComposerDraft, saveComposerTarget } from '$lib/composerDrafts';
 	import { subscribeLiveUpdates, usePaneActive } from '$lib/liveUpdates';
@@ -19,18 +20,22 @@
 	import FusionCanvas from './FusionCanvas.svelte';
 	import FusionCodexWorkspace from './FusionCodexWorkspace.svelte';
 	import FusionCodexWorkbench from './FusionCodexWorkbench.svelte';
+	import FusionPreviewPane from './FusionPreviewPane.svelte';
+	import FusionLogo from './FusionLogo.svelte';
 	import { nativeRequest } from '$lib/codex-native';
 	import FusionImagePicker from './FusionImagePicker.svelte';
 	import ImageAttachmentPreviews from './ImageAttachmentPreviews.svelte';
 
+	type TimelineItem = { id: string; kind: string; text: string; at?: string };
 	type Run = {
 		id?: string; worker: string; delegationId: string | null; status: string; title?: string; activity?: string;
+		summary?: string; latestThought?: string; timeline?: TimelineItem[]; startedAt?: string | null;
 		output?: string;
 		model?: string; effort?: string | null; toolCalls: number; files: string[]; steps: string[];
 		activities?: FusionActivity[]; proxyActivities?: FusionActivity[]; inventory?: string[];
 	};
 	type Turn = { id: string; worker: string; model: string; status: string; delegationId: string | null; error: string | null; run: Run; startedAt?: string; finishedAt?: string };
-	type QueuedTurn = { id: string; prompt: string; worker: string; model: string; effort?: string | null; imageCount: number; queuedAt: string };
+	type QueuedTurn = { id: string; prompt: string; worker: string; model: string; effort?: string | null; imageCount: number; queuedAt: string; steer?: boolean };
 	type ChatReview = { id: string; title: string; status: string; attempts: Run[]; recommendation?: string };
 	type CodexTrace = { activities: FusionActivity[]; count: number; plugins: string[]; workIds: string[]; originWorkIds?: string[] };
 	type ChatImage = { id: string; name: string; mime_type: string; size_bytes: number; url: string };
@@ -76,6 +81,7 @@
 	let stopping = $state(false);
 	let retryingTurn = $state('');
 	let cancellingQueued = $state('');
+	let steeringQueued = $state('');
 	let editingNotes = $state(false);
 	let notesDraft = $state('');
 	let savingNotes = $state(false);
@@ -106,8 +112,75 @@
 	let contextValue = $state('');
 	let savingContext = $state(false);
 	let deletingContext = $state('');
-	let panel = $state<'activity' | 'models' | 'git' | 'notes' | null>(null);
+	let panel = $state<'activity' | 'models' | 'git' | 'preview' | 'notes' | null>(null);
+	let panelWidth = $state(460);
+	let resizingPanel = $state(false);
 	let canvasOpen = $state(false);
+	const starterPrompts = [
+		{
+			title: '审查当前改动',
+			desc: '扫描工作区 Diff，优先报告回归与边界隐患',
+			icon: ShieldCheck,
+			prompt: '请只读审查当前仓库的未提交改动，按严重程度列出可能导致功能回归或边界出错的问题（注明文件与行号），并给出验证建议。',
+		},
+		{
+			title: '多模型分工实现',
+			desc: '自动协调 Codex / Gemini / DeepSeek 协同交付',
+			icon: Sparkles,
+			prompt: '请帮我规划并实现以下需求：先拆解前后端与验证分工，按模型优势并行处理并统一验收。\n\n需求：',
+		},
+		{
+			title: '定位并修复 Bug',
+			desc: '追踪根因、最小改动并补充自动化测试',
+			icon: Bug,
+			prompt: '请帮我定位并修复以下问题：先找到根因与复现路径，做最小精准修复并运行测试验证。\n\n现象：',
+		},
+		{
+			title: '打磨界面与交互',
+			desc: '优化视觉层级、信息密度与明暗主题细节',
+			icon: LayoutTemplate,
+			prompt: '请帮我优化这个页面的 UI 与交互体验，注重现代桌面质感、清晰层级与深浅主题适配：\n\n目标页面：',
+		},
+	];
+
+	function startNativeDrag(event: MouseEvent) {
+		if (event.button !== 0) return;
+		const target = event.target as HTMLElement | null;
+		if (target?.closest('button, a, input, select, summary, [role="button"]')) return;
+		postNativeWindowMessage({ action: 'drag' });
+	}
+
+	function handleNativeDoubleClick(event: MouseEvent) {
+		const target = event.target as HTMLElement | null;
+		if (target?.closest('button, a, input, select, summary, [role="button"]')) return;
+		postNativeWindowMessage({ action: 'zoom' });
+	}
+
+	function startPanelResize(event: PointerEvent) {
+		if (event.button !== 0) return;
+		const startX = event.clientX;
+		const startWidth = panelWidth;
+		resizingPanel = true;
+		const onMove = (move: PointerEvent) => {
+			const maxWidth = Math.max(360, Math.floor(window.innerWidth * 0.72));
+			panelWidth = Math.max(310, Math.min(maxWidth, startWidth + (startX - move.clientX)));
+		};
+		const onUp = () => {
+			resizingPanel = false;
+			window.removeEventListener('pointermove', onMove);
+			window.removeEventListener('pointerup', onUp);
+		};
+		window.addEventListener('pointermove', onMove);
+		window.addEventListener('pointerup', onUp);
+	}
+
+	function pickStarter(text: string) {
+		draft = text;
+		void tick().then(() => {
+			composerInput?.focus();
+			if (composerInput) composerInput.selectionStart = composerInput.selectionEnd = text.length;
+		});
+	}
 	let nativeOpen = $state(false);
 	let nativeThreadId = $state('');
 	let openingNative = $state(false);
@@ -281,7 +354,7 @@
 		return result;
 	}
 
-	async function load(forceScroll = false, sync = forceScroll) {
+	async function load(forceScroll = false, sync = false) {
 		const generation = ++lastRequest;
 		const pinnedToEnd = !scrollBox || scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight < 90;
 		try {
@@ -393,7 +466,7 @@
 		} finally { selectingLead = false; }
 	}
 
-	async function send(operation: 'turns' | 'reviews' = 'turns') {
+	async function send(operation: 'turns' | 'reviews' = 'turns', mode: 'queue' | 'steer' = 'queue') {
 		const content = draft.trim();
 		const selectedImages = operation === 'turns' ? images : [];
 		if (!chat || chat.trashAt || sending || readingImages || selectingLead) return;
@@ -436,7 +509,7 @@
 			}
 			await request(`/${operation}`, 'POST', operation === 'reviews'
 				? { prompt: content, clientId: pending.clientId }
-				: { prompt: content, images: selectedImages, clientId: pending.clientId, turnLead: activeLead, turnModel });
+				: { prompt: content, images: selectedImages, clientId: pending.clientId, turnLead: activeLead, turnModel, ...(currentTurn ? { mode } : {}) });
 			pending = null;
 			if (draft.trim() === content) draft = '';
 			if (operation === 'turns' && images === selectedImages) images = [];
@@ -444,6 +517,17 @@
 		} catch (caught) {
 			error = (caught as Error).message;
 		} finally { sending = false; }
+	}
+
+	async function steerQueued(queueId: string) {
+		if (steeringQueued) return;
+		steeringQueued = queueId;
+		error = '';
+		try {
+			await request(`/queue/${encodeURIComponent(queueId)}/run`, 'POST', {});
+			await load(true);
+		} catch (caught) { error = (caught as Error).message; }
+		finally { steeringQueued = ''; }
 	}
 
 	async function trashChat(restore: boolean) {
@@ -629,9 +713,11 @@
 		return main && active(main.status) ? main.run : review ?? related ?? main?.run;
 	}
 
-	function openPanel(view: 'activity' | 'models' | 'git' | 'notes', trigger?: HTMLElement) {
+	function openPanel(view: 'activity' | 'models' | 'git' | 'preview' | 'notes', trigger?: HTMLElement) {
 		canvasOpen = false;
 		if (trigger) panelTrigger = trigger;
+		if (view === 'preview' && panelWidth < 480) panelWidth = 540;
+		else if (view === 'git' && panelWidth < 460) panelWidth = 490;
 		panel = view;
 	}
 
@@ -685,13 +771,14 @@
 <svelte:head><title>{roomTitle} · Fusion</title></svelte:head>
 
 <svelte:window onkeydown={(event) => {
+	if (event.defaultPrevented) return;
 	if (event.key === 'Escape' && menu?.open) { closeMenu(); menu.querySelector('summary')?.focus(); }
 	else if (event.key === 'Escape' && panel) void closePanel();
 }} onpointerdown={(event) => { if (menu?.open && !menu.contains(event.target as Node)) closeMenu(); }}
 	onfocusin={(event) => { if (menu?.open && !menu.contains(event.target as Node)) closeMenu(); }} />
 
 <section class="fusion-chat" aria-label="Fusion 对话">
-	<header class="fusion-chat-toolbar">
+	<header class="fusion-chat-toolbar" role="presentation" onmousedown={startNativeDrag} ondblclick={handleNativeDoubleClick}>
 		<div class="fusion-chat-title">
 			{#if editingTitle}
 				<form class="flex min-w-0 items-center gap-1.5" onsubmit={(event) => { event.preventDefault(); void saveTitle(); }}>
@@ -701,52 +788,63 @@
 					<button type="button" disabled={savingTitle} class="text-xs text-muted-foreground" onclick={() => (editingTitle = false)}>取消</button>
 				</form>
 			{:else}
-				<h1 title={roomTitle} class="flex items-center gap-1.5">
-					{#if chat?.pinned}<Pin size={13} class="shrink-0 text-primary" aria-label="已置顶" />{/if}
+				<h1 title={roomTitle} class="flex min-w-0 items-center gap-1.5">
+					{#if chat?.pinned}<Pin size={12.5} class="shrink-0 text-primary" aria-label="已置顶" />{/if}
 					<span class="min-w-0 truncate">{roomTitle}</span>
 				</h1>
 			{/if}
-			{#if chat?.imported}
-				<p>{chat.imported.label}{#if chat.imported.syncedAt} <span>· 本机同步至 <time datetime={chat.imported.syncedAt}>{syncDate.format(new Date(chat.imported.syncedAt))}</time></span>{:else} <span>· 本机历史</span>{/if}{#if chat.messageCount !== undefined} <span>· {chat.messageCount} 条消息</span>{/if}</p>
-			{:else if conversationId === 'conv-codex-main'}
-				<p>仅供查阅</p>
+			{#if chat && !archivedLog && !chat.trashAt}
+				<button type="button" class="fusion-workspace-pill"
+					title={'工作目录：' + effectiveWorkspace + '（点击切换）'}
+					disabled={!isNew && !!currentTurn} onclick={() => void openWorkspacePicker()}>
+					<FolderOpen size={12} /><span>{chat.projectName || workspaceName}</span>
+				</button>
 			{/if}
-			{#if chat?.historySync?.status === 'checking'}<p role="status">正在同步原对话…</p>
-			{:else if chat?.historySync?.status === 'unavailable'}<p role="status">部分原始记录暂不可读，已保留可显示的历史。</p>{/if}
-			{#if chat?.imported?.source === 'codex'}
-				{#if chat.imported.historyStatus === 'index-only'}<p>已收录，暂无可读消息</p>
-				{:else if chat.imported.historyStatus === 'partial'}<p>已同步当前能读取的消息</p>{/if}
-			{/if}
-			{#if chat?.sources?.length}
-				<a class="text-xs text-primary hover:underline" href={'/settings?group=' + encodeURIComponent(conversationId) + '#fusion-conversations'}>已合并 {chat.sources.length} 份记录</a>
-			{/if}
-			{#if chat?.projectId}
-				<a class="inline-flex items-center gap-1 text-xs text-primary hover:underline" href={'/projects?project=' + encodeURIComponent(chat.projectId)}>
-					<FolderOpen size={13} />{chat.projectName}
-				</a>
-			{/if}
+			<div class="fusion-chat-sub">
+				{#if chat?.imported}
+					<span>{chat.imported.label}{#if chat.imported.syncedAt} · <time datetime={chat.imported.syncedAt}>{syncDate.format(new Date(chat.imported.syncedAt))}</time>{/if}{#if chat.messageCount !== undefined} · {chat.messageCount} 条{/if}</span>
+				{:else if conversationId === 'conv-codex-main'}
+					<span>仅供查阅</span>
+				{/if}
+				{#if chat?.historySync?.status === 'checking'}<span role="status">同步中…</span>
+				{:else if chat?.historySync?.status === 'unavailable'}<span role="status">部分原记录不可读</span>{/if}
+				{#if chat?.imported?.source === 'codex'}
+					{#if chat.imported.historyStatus === 'index-only'}<span>暂无可读消息</span>
+					{:else if chat.imported.historyStatus === 'partial'}<span>已同步可读部分</span>{/if}
+				{/if}
+				{#if chat?.sources?.length}
+					<a class="text-primary hover:underline" href={'/settings?group=' + encodeURIComponent(conversationId) + '#fusion-conversations'}>合并 {chat.sources.length} 份</a>
+				{/if}
+			</div>
 		</div>
 		{#if chat}
 			<div class="fusion-chat-toolbar-actions">
 				{#if nativeOpen}
 					<button type="button" class="fusion-toolbar-button" aria-label="返回对话" onclick={() => void toggleNative()}>
-						<PanelRight size={16}/><span>返回对话</span>
+						<PanelRight size={15}/><span>返回对话</span>
 					</button>
 				{:else if !archivedLog && !chat.trashAt}
-					<button type="button" class="fusion-toolbar-button" aria-label="Git 改动" title="Git 改动" aria-expanded={panel === 'git'}
+					<button type="button" class="fusion-toolbar-button" aria-label="Git 改动" title="Git 改动与工作树" aria-expanded={panel === 'git'}
 						onclick={(event) => panel === 'git' ? void closePanel() : openPanel('git', event.currentTarget)}>
-						<GitBranch size={16}/><span>改动</span>
+						<GitBranch size={14.5}/><span>改动</span>
+						{#if chat.metrics?.changedFiles.length}
+							<span class="fusion-toolbar-badge">{chat.metrics.changedFiles.length}</span>
+						{/if}
+					</button>
+					<button type="button" class="fusion-toolbar-button" aria-label="实时预览" title="侧边实时预览" aria-expanded={panel === 'preview'}
+						onclick={(event) => panel === 'preview' ? void closePanel() : openPanel('preview', event.currentTarget)}>
+						<Globe size={14.5}/><span>预览</span>
 					</button>
 				{/if}
 				{#if $canvasEnabled && !nativeOpen && !isNew && !archivedLog && !chat.trashAt}
 					<button type="button" class="fusion-toolbar-button" aria-label={canvasOpen ? '关闭画布' : '打开画布'} aria-expanded={canvasOpen}
 						title={canvasOpen ? '返回对话' : '对话画布'} onclick={() => { panel = null; canvasOpen = !canvasOpen; }}>
-						<Frame size={17} /><span>{canvasOpen ? '返回对话' : '画布'}</span>
+						<Frame size={15} /><span>{canvasOpen ? '返回对话' : '画布'}</span>
 					</button>
 				{/if}
-				{#if !nativeOpen}<button type="button" class="fusion-toolbar-button" aria-label="对话详情" aria-expanded={!!panel} aria-controls={panelId}
-					onclick={(event) => panel ? void closePanel() : openPanel('activity', event.currentTarget)}>
-					{#if currentTurn}<Activity size={17} />{:else}<PanelRight size={17} />{/if}
+				{#if !nativeOpen}<button type="button" class="fusion-toolbar-button" aria-label="对话详情" aria-expanded={panel === 'activity' || panel === 'models' || panel === 'notes'} aria-controls={panelId}
+					onclick={(event) => (panel && panel !== 'git' && panel !== 'preview') ? void closePanel() : openPanel('activity', event.currentTarget)}>
+					{#if currentTurn}<Activity size={15} />{:else}<PanelRight size={15} />{/if}
 					<span>{currentTurn ? '执行中' : '对话详情'}</span>
 				</button>{/if}
 				{#if !isNew && !archivedLog && (!chat.trashAt || !chat.protected)}
@@ -858,9 +956,9 @@
 									{/if}
 									{#if message.content}
 										<div class="prose-chat fusion-message-body">
-											{@html renderContent(message.content, { openLinksInNewWindow: true, omitImages: message.metadata?.imported === true })}
+											{@html renderContent(message.content, { openLinksInNewWindow: true, localImagesOnly: message.metadata?.imported === true })}
 										</div>
-										<div class="mt-1 flex items-center gap-3">
+										<div class="fusion-message-actions">
 											<button type="button" class="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
 												aria-label="复制消息" onclick={() => void copyMessage(messageKey(message), message.content)}>
 												{#if copiedKey === messageKey(message)}<Check size={12} />已复制{:else}<Copy size={12} />复制{/if}
@@ -900,22 +998,55 @@
 									{#if session.activities.length}<FusionActivityGroup model={readableModel(session.model)} activities={session.activities} live />{/if}
 								</div>
 							{/each}
-							{#each liveRuns as run (run.delegationId ?? run.id ?? run.worker)}
-								{@const liveText = (run.delegationId ? streamText[run.delegationId] : '') || run.output || ''}
-								<div class="fusion-live-work">
-									<p class="fusion-turn-state" role="status"><i></i>{run.model ? readableModel(run.model) : chat.models.find((model) => model.id === run.worker)?.name} · {run.title || '正在处理'}</p>
-									{#if run.activities?.length || run.proxyActivities?.length}
-										<FusionActivityGroup model={readableModel(run.model || run.worker)} activities={run.activities} proxy={run.proxyActivities} files={run.files} live />
-									{/if}
-									{#if liveText.trim()}
-										<article class="fusion-message" aria-live="polite">
-											<div class="prose-chat fusion-message-body">
-												{@html renderContent(liveText, { openLinksInNewWindow: true })}
+							{#if liveRuns.length}
+								<section class="fusion-live-board" aria-label="各模型实时进展">
+									{#each liveRuns as run (run.delegationId ?? run.id ?? run.worker)}
+										{@const liveText = (run.delegationId ? streamText[run.delegationId] : '') || run.output || ''}
+										{@const modelLabel = run.model ? readableModel(run.model) : (chat.models.find((model) => model.id === run.worker)?.name || run.worker)}
+										{@const milestones = (run.timeline ?? []).slice(-3)}
+										{@const headline = run.summary || run.activity || run.latestThought || '正在分析并推进任务…'}
+										<div class="fusion-live-card" role="status">
+											<div class="fusion-live-card-head">
+												<span class="fusion-live-model">
+													<i class="fusion-status-dot running" aria-hidden="true"></i>
+													<strong>{modelLabel}</strong>
+													{#if liveRuns.length > 1}
+														<span class="fusion-live-role">{run.worker === activeLead ? '主控' : '协作'}</span>
+													{/if}
+												</span>
+												<span class="fusion-live-stats">
+													{#if run.toolCalls > 0}{run.toolCalls} 工具{/if}
+													{#if run.files?.length}{' · '}{run.files.length} 文件{/if}
+												</span>
 											</div>
-										</article>
-									{/if}
-								</div>
-							{/each}
+											{#if milestones.length}
+												<ul class="fusion-live-milestones">
+													{#each milestones as item, idx (item.id)}
+														<li class:active={idx === milestones.length - 1}>
+															<span class="fusion-milestone-mark" aria-hidden="true">{item.kind === 'thought' ? '·' : '›'}</span>
+															<span>{item.text}</span>
+														</li>
+													{/each}
+												</ul>
+											{:else}
+												<p class="fusion-live-headline">{headline}</p>
+											{/if}
+											{#if run.activities?.length || run.proxyActivities?.length}
+												<div class="fusion-live-details">
+													<FusionActivityGroup model="" activities={run.activities} proxy={run.proxyActivities} files={run.files} live />
+												</div>
+											{/if}
+											{#if liveText.trim()}
+												<article class="fusion-message mt-2" aria-live="polite">
+													<div class="prose-chat fusion-message-body">
+														{@html renderContent(liveText, { openLinksInNewWindow: true })}
+													</div>
+												</article>
+											{/if}
+										</div>
+									{/each}
+								</section>
+							{/if}
 							{#if !liveRuns.length && chat.turns.at(-1)?.error && messages.at(-1)?.message_type !== 'error'}
 								{@const failedTurn = chat.turns.at(-1)!}
 								<div class="flex items-center gap-3 text-sm text-destructive" role="status">
@@ -929,21 +1060,38 @@
 						</div>
 					{:else}
 						<div class="fusion-empty-room">
-							<span class="fusion-mark" aria-hidden="true"></span>
-							<h2>{isNew ? '今天想做什么？' : '继续对话'}</h2>
-								{#if isNew}<p class="text-sm text-muted-foreground">直接说需求，主控会按需分工。各模型都在这里汇报。</p>
-								{#if !usageStore.configured && !usageStore.smartDetection && usageStore.snapshot}
-									<button type="button" class="mt-2 text-xs text-primary" onclick={() => quota?.open()}>
-										设置智能检测 · 推荐{modes[usageStore.policy.mode]} ›
-									</button>
-								{/if}
-								<a href={draftProject ? '/projects?project=' + encodeURIComponent(draftProject) : '/history'}>查看已有对话 <span aria-hidden="true">↗</span></a>{/if}
+							<div class="fusion-empty-logo">
+								<FusionLogo size={46} />
+							</div>
+							<h2>{isNew ? '今天想推进什么？' : '继续对话'}</h2>
+							{#if isNew}
+								<p class="fusion-empty-subtitle">直接描述目标，主控会按任务复杂度自动协调 Codex、Gemini 与 DeepSeek，并在此统一汇报。</p>
+								<div class="fusion-starter-grid" aria-label="常用任务模板">
+									{#each starterPrompts as item (item.title)}
+										<button type="button" class="fusion-starter-card" onclick={() => pickStarter(item.prompt)}>
+											<span class="fusion-starter-head">
+												<item.icon size={14} strokeWidth={1.9} />
+												<span>{item.title}</span>
+											</span>
+											<small>{item.desc}</small>
+										</button>
+									{/each}
+								</div>
+								<div class="fusion-empty-links">
+									{#if !usageStore.configured && !usageStore.smartDetection && usageStore.snapshot}
+										<button type="button" class="fusion-empty-pill" onclick={() => quota?.open()}>
+											设置智能检测 · 推荐{modes[usageStore.policy.mode]} ›
+										</button>
+									{/if}
+									<a class="fusion-empty-link" href={draftProject ? '/projects?project=' + encodeURIComponent(draftProject) : '/history'}>查看已有对话 <span aria-hidden="true">↗</span></a>
+								</div>
+							{/if}
 						</div>
 					{/if}
 				</div>
 
 				{#if !chat.trashAt && !archivedLog}
-				<form class="fusion-composer-area" onsubmit={(event) => { event.preventDefault(); void send(); }}>
+				<form class="fusion-composer-area" onsubmit={(event) => { event.preventDefault(); void send('turns', currentTurn ? 'steer' : 'queue'); }}>
 					<div class="fusion-chat-inner">
 						{#if workspaceOpen}
 							<div class="mb-2 space-y-2 rounded-xl border border-border/80 bg-card px-3 py-2.5 text-xs" aria-label="切换工作目录">
@@ -971,17 +1119,45 @@
 							</div>
 						{/if}
 						{#if chat.queuedTurns?.length}
-							<div class="mb-2 space-y-1 rounded-xl border border-border/70 bg-muted/40 px-3 py-2 text-xs" aria-label="待发送队列">
+							<div class="mb-2 space-y-1.5 rounded-xl border border-border/70 bg-muted/40 px-3 py-2 text-xs" aria-label="待发送队列">
 								{#each chat.queuedTurns as item, idx (item.id)}
 									<div class="flex items-center justify-between gap-2">
 										<span class="min-w-0 truncate text-muted-foreground">
-											<strong class="font-medium text-foreground">待发 {idx + 1} · {readableModel(item.model)}</strong>
+											<strong class="font-medium text-foreground">{item.steer ? '即将引导' : `待发 ${idx + 1}`} · {readableModel(item.model)}</strong>
 											{' · '}{item.prompt || `图片消息 (${item.imageCount})`}
 										</span>
-										<button type="button" class="shrink-0 text-muted-foreground hover:text-foreground" aria-label="取消这条待发消息"
-											disabled={cancellingQueued === item.id} onclick={() => void removeQueued(item.id)}><X size={13} /></button>
+										<div class="flex shrink-0 items-center gap-2">
+											{#if !item.steer}
+												<button type="button" class="text-[11px] font-medium text-primary hover:underline disabled:opacity-40"
+													disabled={steeringQueued === item.id} onclick={() => void steerQueued(item.id)}>
+													{steeringQueued === item.id ? '引导中…' : '立即引导'}
+												</button>
+											{/if}
+											<button type="button" class="shrink-0 text-muted-foreground hover:text-foreground" aria-label="取消这条待发消息"
+												disabled={cancellingQueued === item.id} onclick={() => void removeQueued(item.id)}><X size={13} /></button>
+										</div>
 									</div>
 								{/each}
+							</div>
+						{/if}
+						{#if staleChoice || creditWarning || imageUnsupported || (routingReason && !staleChoice && !imageUnsupported)}
+							<div class="fusion-composer-strip" role="status">
+								{#if staleChoice}
+									<span>当前 Codex 目录中没有此模型或档位，请在「模型设置」重新选择。</span>
+								{:else if imageUnsupported}
+									<span>发图片时请选 Codex 或 Antigravity。豆包 CLI 当前只接收文字。</span>
+								{:else}
+									{#if routingReason}
+										<span class="min-w-0 truncate">智能检测 · {routingReason}</span>
+										{#if chat.models.find((model) => model.id === chat?.lead)?.available}
+											<button type="button" class="shrink-0 font-medium text-primary hover:underline" disabled={selectingLead || sending}
+												onclick={() => { if (chat) void changeLead(chat.lead); }}>沿用原主控</button>
+										{/if}
+									{/if}
+									{#if creditWarning}
+										<span class="shrink-0">仍有可用积分，本轮继续使用 GPT 可能消耗积分。</span>
+									{/if}
+								{/if}
 							</div>
 						{/if}
 						<div class="fusion-composer" bind:this={composer}>
@@ -989,11 +1165,12 @@
 								name: image.name, mimeType: image.mime_type, src: imageDataUrl(image),
 							}))} onremove={sending ? undefined : (index) => { images = images.filter((_, i) => i !== index); }} />
 							<textarea aria-label="发给当前主控" bind:this={composerInput} bind:value={draft} maxlength="8000" rows="2" readonly={isNew && sending}
-								placeholder={matchingLead ? '和 ' + matchingLead.name + ' 一起工作' : '输入消息'}
+								placeholder={currentTurn ? '输入引导消息：回车立即打断并按新指示继续，⌘↵ 排入下轮' : matchingLead ? '和 ' + matchingLead.name + ' 一起工作' : '输入消息'}
 								onkeydown={(event) => {
 									if (!event.isComposing && event.keyCode !== 229 && !event.shiftKey && event.key === 'Enter') {
 										event.preventDefault();
-										void send();
+										if (currentTurn && (event.metaKey || event.ctrlKey)) void send('turns', 'queue');
+										else void send('turns', currentTurn ? 'steer' : 'queue');
 									}
 								}}></textarea>
 							<div class="fusion-composer-toolbar">
@@ -1027,32 +1204,22 @@
 									<ChevronDown size={12} />
 								</button>
 								{#if currentTurn}
+									{#if draft.trim() || images.length}
+										<button type="button" class="fusion-queue-btn" aria-label="排入下轮" title="等当前轮完成后再执行 (⌘↵)"
+											disabled={sending || readingImages || selectingLead || imageUnsupported || staleChoice || !matchingLead?.available}
+											onclick={() => void send('turns', 'queue')}>排入下轮</button>
+										<button type="submit" class="fusion-steer-btn" aria-label={sending ? '正在引导' : '立即引导'} title="中止当前未完成步骤并按这条引导继续 (↵)"
+											disabled={sending || readingImages || selectingLead || imageUnsupported || staleChoice || !matchingLead?.available}>
+											<ArrowUp size={14} strokeWidth={2.3} /><span>立即引导</span>
+										</button>
+									{/if}
 									<button type="button" class="fusion-send fusion-send-stop" aria-label="停止本轮" title="停止本轮"
 										disabled={stopping} onclick={() => void stop(currentTurn!.id)}><Square size={13} fill="currentColor" /></button>
-									{#if draft.trim() || images.length}
-										<button type="submit" class="fusion-send" aria-label={sending ? '正在加入队列' : '加入待发队列'} title="加入待发队列"
-											disabled={sending || readingImages || selectingLead || imageUnsupported || staleChoice || !matchingLead?.available}><ArrowUp size={19} strokeWidth={2.2} /></button>
-									{/if}
 								{:else}
 									<button type="submit" class="fusion-send" aria-label={sending ? '正在发送' : '发送'} title="发送"
-										disabled={sending || readingImages || selectingLead || (!draft.trim() && !images.length) || imageUnsupported || staleChoice || !matchingLead?.available}><ArrowUp size={19} strokeWidth={2.2} /></button>
+										disabled={sending || readingImages || selectingLead || (!draft.trim() && !images.length) || imageUnsupported || staleChoice || !matchingLead?.available}><ArrowUp size={17} strokeWidth={2.2} /></button>
 								{/if}
 							</div>
-							{#if staleChoice}
-								<p class="px-3 pb-2 text-xs text-muted-foreground" role="status">当前 Codex 目录中没有此模型或档位，请在「模型设置」重新选择。</p>
-							{:else if creditWarning}
-								<p class="px-3 pb-2 text-xs text-muted-foreground" role="status">仍有可用积分，本轮继续使用 GPT 可能消耗积分。</p>
-							{/if}
-							{#if routingReason && !staleChoice && !imageUnsupported}
-								<div class="flex items-center justify-between gap-2 px-3 pb-2 text-xs text-muted-foreground" role="status">
-									<span class="min-w-0 truncate">智能检测 · {routingReason}</span>
-									{#if chat.models.find((model) => model.id === chat?.lead)?.available}
-										<button type="button" class="shrink-0 text-primary hover:underline" disabled={selectingLead || sending}
-											onclick={() => { if (chat) void changeLead(chat.lead); }}>沿用原主控</button>
-									{/if}
-								</div>
-							{/if}
-							{#if imageUnsupported}<p class="px-3 pb-2 text-xs text-muted-foreground" role="status">发图片时请选 Codex 或 Antigravity。豆包 CLI 当前只接收文字。</p>{/if}
 						</div>
 						<div class="fusion-compose-foot">
 							<button type="button" class="inline-flex items-center gap-1 hover:text-foreground disabled:opacity-50"
@@ -1071,18 +1238,36 @@
 
 			{#if panel}
 				<button type="button" class="fusion-panel-scrim" aria-label="关闭对话详情" onclick={() => void closePanel()}></button>
-				<aside id={panelId} class="fusion-panel" class:fusion-panel-git={panel === 'git'} aria-label="对话详情">
+				<div
+					class="fusion-panel-resize"
+					class:dragging={resizingPanel}
+					role="separator"
+					aria-orientation="vertical"
+					aria-label="调整侧栏宽度"
+					onpointerdown={startPanelResize}
+				></div>
+				<aside
+					id={panelId}
+					class="fusion-panel"
+					class:fusion-panel-git={panel === 'git'}
+					class:fusion-panel-preview={panel === 'preview'}
+					style:--fusion-panel-width={panelWidth + 'px'}
+					aria-label="对话详情"
+				>
 					<div class="fusion-panel-head">
-						<h2>对话详情</h2>
-						<button type="button" class="fusion-icon-button" onclick={() => void closePanel()} aria-label="关闭对话详情" title="关闭对话详情"><X size={17} /></button>
+						<h2>{panel === 'git' ? 'Git 改动与工作树' : panel === 'preview' ? '实时预览' : '对话详情'}</h2>
+						<button type="button" class="fusion-icon-button" onclick={() => void closePanel()} aria-label="关闭对话详情" title="关闭对话详情"><X size={16} /></button>
 					</div>
 					<nav class="fusion-panel-tabs" aria-label="对话详情选项">
 						<button type="button" aria-pressed={panel === 'activity'} onclick={() => openPanel('activity')}>活动</button>
 						<button type="button" aria-pressed={panel === 'models'} onclick={() => openPanel('models')}>模型</button>
-						{#if !archivedLog && !chat.trashAt}<button type="button" aria-pressed={panel === 'git'} onclick={() => openPanel('git')}>改动</button>{/if}
+						{#if !archivedLog && !chat.trashAt}
+							<button type="button" aria-pressed={panel === 'git'} onclick={() => openPanel('git')}>改动</button>
+							<button type="button" aria-pressed={panel === 'preview'} onclick={() => openPanel('preview')}>预览</button>
+						{/if}
 						{#if !isNew && !archivedLog}<button type="button" aria-pressed={panel === 'notes'} onclick={() => openPanel('notes')}>共享笔记</button>{/if}
 					</nav>
-					<div class="fusion-panel-body">
+					<div class="fusion-panel-body" class:fusion-panel-body-flush={panel === 'preview'}>
 						{#if panel === 'activity'}
 							{#if !isNew}<a class="text-xs text-primary hover:underline" href={'/settings?group=' + encodeURIComponent(conversationId) + '#fusion-conversations'}>管理对话关联</a>{/if}
 							{#if chat.metrics && chat.metrics.totalRuns > 0}
@@ -1148,6 +1333,8 @@
 							<FusionModelSettings {conversationId} inline initial={draftModels} onSelection={chooseModel} disabled={sending || !!chat.trashAt || archivedLog} />
 						{:else if panel === 'git'}
 							<FusionCodexWorkspace cwd={effectiveWorkspace} revision={currentTurn?.id ?? chat.turns.at(-1)?.finishedAt ?? ''} onDraft={addCheck}/>
+						{:else if panel === 'preview'}
+							<FusionPreviewPane />
 						{:else}
 							<section class="space-y-3 pt-2">
 								<h3 class="text-xs font-semibold">共享笔记</h3>

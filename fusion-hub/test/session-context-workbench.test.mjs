@@ -406,3 +406,55 @@ test('formatReviewMessage formats structured dual-model conclusions cleanly', ()
 	assert.match(formatted, /\*\*待验证事项\*\*[\s\S]*- 补一条高并发压测/);
 	assert.equal(formatReviewMessage(null, '回退文本'), '回退文本');
 });
+
+test('listChats exposes live thread status, activeWorker and changedFileCount', () => {
+	const convId = 'chat-live-status';
+	store.state.conversations.push({
+		id: convId, project_id: store.state.projects[0].id, title: '实时状态验证',
+		created_at: '2026-12-24T10:00:00.000Z', updated_at: '2026-12-24T10:01:00.000Z', participants: [],
+	});
+	store.state.chatRooms[convId] = {
+		id: convId, lead: 'codex-worker', workspace: store.state.workspace, notes: '', sessions: {},
+		turns: [
+			{ id: 't-done', worker: 'codex-worker', status: 'completed', run: { files: ['src/a.ts', 'src/b.ts'] } },
+			{ id: 't-run', worker: 'antigravity', status: 'running', run: { files: ['src/b.ts', 'src/c.ts'] } },
+		],
+	};
+	const live = listChats('').find((row) => row.id === convId);
+	assert.equal(live.status, 'running');
+	assert.equal(live.activeWorker, 'antigravity');
+	assert.equal(live.changedFileCount, 3);
+	store.state.chatRooms[convId].turns[1].status = 'completed';
+	const idle = listChats('').find((row) => row.id === convId);
+	assert.equal(idle.status, 'idle');
+	assert.equal(idle.changedFileCount, 3);
+});
+
+test('sendChatMessage mode=steer prepends guidance and marks active turn steered', () => {
+	const convId = 'chat-steer-verify';
+	store.state.conversations.push({
+		id: convId, project_id: store.state.projects[0].id, title: '中途引导测试',
+		created_at: '2026-12-24T11:00:00.000Z', updated_at: '2026-12-24T11:00:00.000Z', participants: [],
+	});
+	store.state.chatRooms[convId] = {
+		id: convId, lead: 'codex-worker', workspace: store.state.workspace, notes: '', sessions: {},
+		turns: [{ id: 'turn-active', clientId: 'c-active', worker: 'codex-worker', model: 'gpt-6.2-sol', status: 'running', delegationId: null }],
+		queuedTurns: [{ id: 'q-existing', clientId: 'c-old', prompt: '旧排队消息', worker: 'codex-worker', model: 'gpt-6.2-sol', queuedAt: '2026-12-24T11:00:01.000Z' }],
+	};
+	const steered = sendChatMessage(convId, { prompt: '先停一下，优先修滚动条', clientId: 'c-steer-1', mode: 'steer' });
+	assert.equal(steered.steering, true);
+	assert.equal(store.state.chatRooms[convId].turns[0].steered, true);
+	assert.equal(store.state.chatRooms[convId].queuedTurns[0].prompt, '先停一下，优先修滚动条');
+	assert.equal(store.state.chatRooms[convId].queuedTurns[0].steer, true);
+	assert.equal(store.state.chatRooms[convId].queuedTurns[1].prompt, '旧排队消息');
+});
+
+test('buildTurnPrompt keeps Antigravity clean first turn free of internal wrappers', () => {
+	const room = { id: 'chat-agy-clean', notes: '', turns: [], sessionNotes: {} };
+	const built = buildTurnPrompt({
+		room, worker: 'antigravity', turnId: 't1', userMessage: '帮我看看这个图标',
+		sessionId: null, messages: [], preferences: '', scopedContext: [],
+	});
+	assert.equal(built.mode, 'clean');
+	assert.equal(built.prompt, '帮我看看这个图标');
+});

@@ -575,7 +575,7 @@
 	}
 </script>
 
-<svelte:head><title>主控制面板 · XpressClaw Fusion</title></svelte:head>
+<svelte:head><title>主控制面板 · Fusion</title></svelte:head>
 
 <div class="control-center relative h-full min-h-0 overflow-y-auto bg-background" data-dashboard-page>
 	<div class="control-grid pointer-events-none absolute inset-0" aria-hidden="true"></div>

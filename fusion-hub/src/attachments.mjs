@@ -90,7 +90,7 @@ export function originalMessageImages(content) {
 	const images = [];
 	let count = 0;
 	for (const block of content ?? []) {
-		if (['image', 'localImage', 'input_image', 'audio', 'input_audio'].includes(block?.type)) {
+		if (['image', 'localImage', 'input_image', 'output_image', 'image_url', 'audio', 'input_audio'].includes(block?.type)) {
 			count++;
 			if (images.length < maxCount && !['audio', 'input_audio'].includes(block.type)) {
 				const preview = attachmentPreview(block);
@@ -110,6 +110,19 @@ export function originalMessageImages(content) {
 		}
 	}
 	return { count, images };
+}
+
+export function previewBase64Image(base64Data, mime = 'image/png', name = 'generated.png') {
+	if (typeof base64Data !== 'string' || !base64Data.trim()) return null;
+	try {
+		const cleaned = base64Data.trim();
+		const bytes = Buffer.from(cleaned, 'base64');
+		const detected = imageMime(bytes) || mime;
+		if (!Object.hasOwn(extensions, detected) || bytes.length > maxImageBytes) return null;
+		return saveImage(bytes, detected, name);
+	} catch {
+		return null;
+	}
 }
 
 export function serveAttachment(req, res, id) {

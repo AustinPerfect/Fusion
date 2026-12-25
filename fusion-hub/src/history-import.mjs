@@ -54,7 +54,7 @@ function backgroundIds() {
 			const cid = conversationId('codex', run.nativeSessionId);
 			if (cid !== run.conversationId) ids.add(cid);
 		}
-		if (run.workerId === 'antigravity') ids.add(conversationId('antigravity-cli', run.nativeSessionId));
+		if (run.workerId === 'antigravity' && !run.syncToAntigravityDesktop) ids.add(conversationId('antigravity-cli', run.nativeSessionId));
 		if (run.workerId === 'deepseek-v4-1-flash') ids.add(conversationId('doubao', run.nativeSessionId));
 	}
 	return ids;
@@ -223,7 +223,7 @@ export function listHistory({ query = '', source = 'all', offset = 0 }) {
 	};
 }
 
-function runImport(source, { live = false, target = null, fullScan = false } = {}) {
+function runImport(source, { live = false, target = null, fullScan = false, force = false } = {}) {
 	const stats = {
 		status: 'running', source, discovered: 0, imported: 0, updated: 0, existing: 0, empty: 0, unavailable: 0, deferred: 0, background: 0,
 		sourceErrors: [], startedAt: nowIso(),
@@ -233,7 +233,7 @@ function runImport(source, { live = false, target = null, fullScan = false } = {
 	const requestedSourceId = target ? nativeKey(store.state.conversations.find((entry) => entry.id === target)) ?? target : null;
 	const known = Object.fromEntries(store.state.conversations.filter((entry) => entry.imported && (!target || entry.id === target))
 		.map((entry) => [nativeKey(entry), {
-			signature: target && entry.imported.source === 'codex' && entry.imported.attachmentFormat !== 2 ? null : entry.imported.signature,
+			signature: force || (target && entry.imported.source === 'codex' && entry.imported.attachmentFormat !== 3) ? null : entry.imported.signature,
 			updatedAt: entry.imported.sourceUpdatedAt || entry.updated_at,
 			historyStatus: entry.imported.historyStatus, checkedAt: entry.imported.checkedAt,
 		}]));
@@ -253,7 +253,7 @@ function runImport(source, { live = false, target = null, fullScan = false } = {
 			if (target && target !== entry.id) continue;
 			const session = store.state.chatRooms[entry.id]?.sessions?.['codex-worker'];
 			if (session && !entry.trashAt && entry.imported?.nativeThreadId && entry.imported.nativeThreadId !== session) {
-				if (continuationOwner(store.state, session) === entry.id) continuations[session] = checkedContinuations.get(session)?.signature ?? null;
+				if (continuationOwner(store.state, session) === entry.id) continuations[session] = force ? null : (checkedContinuations.get(session)?.signature ?? null);
 			}
 		}
 	}
@@ -311,7 +311,7 @@ function runImport(source, { live = false, target = null, fullScan = false } = {
 	const timeout = setTimeout(() => { child.kill(); finish('failed'); }, target ? 45_000 : live ? 180_000 : 1_200_000);
 	child.once('error', () => finish('failed'));
 	child.once('close', (code) => finish(code === 0 && !stats.sourceErrors.length ? 'completed' : 'failed'));
-	child.send({ known, continuations, background: [...backgroundIds()], live, target: requestedSourceId, fullScan }, (error) => {
+	child.send({ known, continuations, background: [...backgroundIds()], live, target: requestedSourceId, fullScan, force }, (error) => {
 		if (error) { child.kill(); finish('failed'); }
 	});
 	return { stats, done };
@@ -366,7 +366,7 @@ function refreshImported(entry, force) {
 	if (!force && previous?.checkedAt && Date.now() - Date.parse(previous.checkedAt) < 12_000) return null;
 
 	refreshStatus.set(id, { status: 'checking', checkedAt: previous?.checkedAt ?? null });
-	const run = runImport(entry.imported.source, { live: true, target: id });
+	const run = runImport(entry.imported.source, { live: true, target: id, force });
 	const completion = run.done.then((stats) => {
 		const session = store.state.chatRooms[id]?.sessions?.['codex-worker'];
 		const needsContinuation = session && continuationOwner(store.state, session) === id;

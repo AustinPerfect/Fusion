@@ -6,28 +6,36 @@
 		<meta name="color-scheme" content="light dark" />
 		<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f9f9fa" />
 		<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0d11" />
-		<meta name="description" content="XpressClaw control plane for agents, tasks, and workflows." />
+		<meta name="description" content="Fusion — 多模型 AI 协同工作台" />
 		<meta name="mobile-web-app-capable" content="yes" />
 		<meta name="apple-mobile-web-app-capable" content="yes" />
 		<meta name="apple-mobile-web-app-status-bar-style" content="default" />
-		<meta name="apple-mobile-web-app-title" content="XpressClaw" />
+		<meta name="apple-mobile-web-app-title" content="Fusion" />
 		<script>
 			(() => {
 				let preference = 'system';
+				let style = 'codex';
 				try {
 					const stored = localStorage.getItem('xpressclaw.theme');
 					if (stored === 'light' || stored === 'dark' || stored === 'system') preference = stored;
+					const storedStyle = localStorage.getItem('fusion.style');
+					if (storedStyle === 'codex' || storedStyle === 'claude' || storedStyle === 'linear' || storedStyle === 'sage' || storedStyle === 'nord') {
+						style = storedStyle;
+					}
 				} catch {}
 				const dark = preference === 'dark'
 					|| (preference === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
 				document.documentElement.classList.toggle('dark', dark);
 				document.documentElement.dataset.theme = preference;
+				document.documentElement.dataset.fusionStyle = style;
+				if (window.__FUSION_MACOS__) document.documentElement.dataset.fusionMacos = '1';
 			})();
 		</script>
-		<link rel="icon" href="%sveltekit.assets%/favicon.svg" />
-		<link rel="apple-touch-icon" href="%sveltekit.assets%/icon.png" />
-		<link rel="manifest" href="%sveltekit.assets%/manifest.webmanifest" />
-		<title>xpressclaw</title>
+		<link rel="icon" href="%sveltekit.assets%/favicon.svg?v=saturn2" type="image/svg+xml" />
+		<link rel="icon" href="%sveltekit.assets%/icon-32.png?v=saturn2" sizes="32x32" type="image/png" />
+		<link rel="apple-touch-icon" href="%sveltekit.assets%/icon.png?v=saturn2" />
+		<link rel="manifest" href="%sveltekit.assets%/manifest.webmanifest?v=saturn2" />
+		<title>Fusion</title>
 		%sveltekit.head%
 	</head>
 	<body class="min-h-screen bg-background text-foreground antialiased" data-sveltekit-preload-data="hover">

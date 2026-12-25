@@ -1,13 +1,13 @@
 {
-	"name": "XpressClaw",
-	"short_name": "XpressClaw",
-	"description": "XpressClaw control plane for agents, tasks, and workflows.",
-	"start_url": "/",
+	"name": "Fusion",
+	"short_name": "Fusion",
+	"description": "Fusion — 多模型 AI 协同工作台",
+	"start_url": "/conversations/new",
 	"scope": "/",
 	"display": "standalone",
 	"orientation": "any",
 	"background_color": "#0b0d11",
-	"theme_color": "#0b0d11",
+	"theme_color": "#0e1932",
 	"icons": [
 		{
 			"src": "/icon.png",

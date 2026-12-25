@@ -3,9 +3,16 @@
 	import { settings } from '$lib/api';
 	import {
 		getThemePreference,
+		getThemeStyle,
+		resolveTheme,
 		setThemePreference,
+		setThemeStyle,
+		subscribeTheme,
+		STYLE_STORAGE_KEY,
 		THEME_STORAGE_KEY,
+		THEME_STYLES,
 		type ThemePreference,
+		type ThemeStyleId,
 	} from '$lib/theme';
 	import { setCachedProfile } from '$lib/utils';
 
@@ -18,6 +25,8 @@
 	let profileName = $state('');
 	let profileSaved = $state(false);
 	let selectedTheme = $state<ThemePreference>('system');
+	let selectedStyle = $state<ThemeStyleId>('codex');
+	let darkPreview = $state(false);
 	let fileInput: HTMLInputElement;
 	const themeOptions: {
 		value: ThemePreference;
@@ -98,14 +107,24 @@
 
 	function chooseTheme(preference: ThemePreference) {
 		selectedTheme = preference;
-		setThemePreference(preference);
+		darkPreview = setThemePreference(preference) === 'dark';
+	}
+
+	function chooseStyle(style: ThemeStyleId) {
+		selectedStyle = setThemeStyle(style);
 	}
 
 	onMount(() => {
-		selectedTheme = getThemePreference();
+		const syncLocal = () => {
+			selectedTheme = getThemePreference();
+			selectedStyle = getThemeStyle();
+			darkPreview = resolveTheme(selectedTheme) === 'dark';
+		};
+		syncLocal();
+		const unsubscribeTheme = subscribeTheme(syncLocal);
 		const syncSelectedTheme = (event: StorageEvent) => {
-			if (event.key === THEME_STORAGE_KEY || event.key === null) {
-				selectedTheme = getThemePreference();
+			if (event.key === THEME_STORAGE_KEY || event.key === STYLE_STORAGE_KEY || event.key === null) {
+				syncLocal();
 			}
 		};
 		window.addEventListener('storage', syncSelectedTheme);
@@ -123,7 +142,10 @@
 			}
 		});
 
-		return () => window.removeEventListener('storage', syncSelectedTheme);
+		return () => {
+			unsubscribeTheme();
+			window.removeEventListener('storage', syncSelectedTheme);
+		};
 	});
 </script>
 
@@ -192,8 +214,8 @@
 	<!-- Appearance -->
 	<div class="rounded-lg border border-border bg-card p-4 space-y-4">
 		<div>
-			<h2 class="text-sm font-semibold">Appearance</h2>
-			<p class="mt-1 text-xs text-muted-foreground">Choose how XpressClaw looks on this device.</p>
+			<h2 class="text-sm font-semibold">外观</h2>
+			<p class="mt-1 text-xs text-muted-foreground">选择 Fusion 在本机的界面主题与明暗模式。</p>
 		</div>
 		<div class="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Appearance">
 			{#each themeOptions as option (option.value)}
@@ -227,6 +249,42 @@
 					</span>
 				</label>
 			{/each}
+		</div>
+
+		<div class="border-t border-border pt-4 space-y-2.5">
+			<div>
+				<h3 class="text-xs font-semibold">界面主题风格</h3>
+				<p class="mt-0.5 text-xs text-muted-foreground">自由切换桌面配色与排版风格，可与浅色/深色自由组合。</p>
+			</div>
+			<div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3" role="radiogroup" aria-label="界面主题风格">
+				{#each THEME_STYLES as preset (preset.id)}
+					{@const colors = darkPreview ? preset.swatches.dark : preset.swatches.light}
+					<label
+						data-fusion-style-option={preset.id}
+						class="flex cursor-pointer items-center gap-3 rounded-lg border p-2.5 transition-colors
+							{selectedStyle === preset.id
+								? 'border-primary bg-primary/5 ring-1 ring-primary/20'
+								: 'border-border hover:bg-accent/50'}"
+					>
+						<input
+							class="sr-only"
+							type="radio"
+							name="fusion-style"
+							value={preset.id}
+							checked={selectedStyle === preset.id}
+							onchange={() => chooseStyle(preset.id)}
+						/>
+						<span class="relative h-7 w-10 shrink-0 overflow-hidden rounded-md border border-border/80" style:background={colors[0]} aria-hidden="true">
+							<span class="absolute inset-y-0 left-0 w-3.5 border-r border-black/10" style:background={colors[1]}></span>
+							<span class="absolute bottom-1.5 right-1.5 h-2 w-2 rounded-full" style:background={colors[2]}></span>
+						</span>
+						<span class="min-w-0">
+							<span class="block text-xs font-semibold">{preset.name}</span>
+							<span class="block truncate text-[11px] text-muted-foreground">{preset.tagline}</span>
+						</span>
+					</label>
+				{/each}
+			</div>
 		</div>
 	</div>
 

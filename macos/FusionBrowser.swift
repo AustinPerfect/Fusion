@@ -6,15 +6,25 @@ final class FusionBrowser: NSObject, WKNavigationDelegate {
     let view = NSStackView()
     private let webView: WKWebView
     private let workspaceURL: URL
+    private let onBackToWorkspace: (() -> Void)?
     private let address = NSTextField()
     private let status = NSTextField(labelWithString: "")
+    private lazy var backToWorkspace: NSButton = {
+        let button = NSButton(title: "返回工作台", target: self, action: #selector(returnToWorkspace))
+        button.image = NSImage(systemSymbolName: "chevron.backward", accessibilityDescription: "返回工作台")
+        button.imagePosition = .imageLeading
+        button.bezelStyle = .texturedRounded
+        button.toolTip = "返回工作台 (⌘1)"
+        return button
+    }()
     private lazy var previous = icon("chevron.left", "后退", #selector(goBack))
     private lazy var next = icon("chevron.right", "前进", #selector(goForward))
     private lazy var refresh = icon("arrow.clockwise", "刷新页面", #selector(reload))
     private lazy var external = icon("arrow.up.right.square", "用系统浏览器打开", #selector(openInSystemBrowser))
 
-    init(workspaceURL: URL) {
+    init(workspaceURL: URL, onBackToWorkspace: (() -> Void)? = nil) {
         self.workspaceURL = workspaceURL
+        self.onBackToWorkspace = onBackToWorkspace
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         webView = WKWebView(frame: .zero, configuration: configuration)
@@ -34,10 +44,10 @@ final class FusionBrowser: NSObject, WKNavigationDelegate {
         address.setContentHuggingPriority(.defaultLow, for: .horizontal)
         address.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let bar = NSStackView(views: [previous, next, refresh, address, external])
+        let bar = NSStackView(views: [backToWorkspace, previous, next, refresh, address, external])
         bar.alignment = .centerY
         bar.spacing = 7
-        bar.edgeInsets = NSEdgeInsets(top: 7, left: 13, bottom: 7, right: 13)
+        bar.edgeInsets = NSEdgeInsets(top: 10, left: 78, bottom: 8, right: 14)
 
         let rule = NSBox()
         rule.boxType = .separator
@@ -85,6 +95,7 @@ final class FusionBrowser: NSObject, WKNavigationDelegate {
         webView.load(URLRequest(url: url))
     }
 
+    @objc private func returnToWorkspace() { onBackToWorkspace?() }
     @objc func goBack() { webView.goBack() }
     @objc func goForward() { webView.goForward() }
     @objc func reload() { webView.reloadFromOrigin() }

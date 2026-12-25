@@ -15,7 +15,7 @@
 	let data = $state<Status>({ checkpoint: null, work: [] });
 	let workspace = $state<Git>();
 	let note = $state('');
-
+	
 	let pending = $state('');
 	let message = $state('');
 	let error = $state('');

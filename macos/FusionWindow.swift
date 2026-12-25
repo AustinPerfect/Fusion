@@ -1,15 +1,23 @@
 import AppKit
 import WebKit
 
+private final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(controller, didReceive: message)
+    }
+}
+
 @MainActor
-final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
     private let startURL: URL
     private var window: NSWindow?
     private var webView: WKWebView?
     private var activeDownloads: [WKDownload] = []
-    private lazy var browser = FusionBrowser(workspaceURL: startURL)
-    private lazy var panes = NSSegmentedControl(labels: ["工作台", "浏览器"], trackingMode: .selectOne,
-                                                target: self, action: #selector(selectPane))
+    private lazy var browser = FusionBrowser(workspaceURL: startURL) { [weak self] in
+        self?.showWorkspace()
+    }
     private var browsing = false
 
     init(startURL: URL) {
@@ -17,20 +25,40 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let view = WKWebView(frame: .zero)
+        let config = WKWebViewConfiguration()
+        let contentController = WKUserContentController()
+        let macosFlag = WKUserScript(
+            source: """
+            window.__FUSION_MACOS__ = true;
+            if (document.documentElement) document.documentElement.dataset.fusionMacos = '1';
+            document.addEventListener('DOMContentLoaded', function() {
+                if (document.documentElement) document.documentElement.dataset.fusionMacos = '1';
+            });
+            """,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        contentController.addUserScript(macosFlag)
+        contentController.add(WeakMessageHandler(target: self), name: "fusionWindow")
+        config.userContentController = contentController
+
+        let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsBackForwardNavigationGestures = true
         webView = view
 
         let mainWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1160, height: 760),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: NSRect(x: 0, y: 0, width: 1240, height: 800),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         mainWindow.title = "Fusion"
-        mainWindow.minSize = NSSize(width: 440, height: 480)
+        mainWindow.titleVisibility = .hidden
+        mainWindow.titlebarAppearsTransparent = true
+        mainWindow.isMovableByWindowBackground = false
+        mainWindow.minSize = NSSize(width: 520, height: 500)
         mainWindow.contentView = contentView(for: view)
         mainWindow.center()
         mainWindow.setFrameAutosaveName("Fusion 主窗口")
@@ -41,16 +69,15 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         view.load(URLRequest(url: startURL, cachePolicy: .reloadIgnoringLocalCacheData))
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "fusionWindow")
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
 
     private func contentView(for workspace: WKWebView) -> NSView {
-        panes.selectedSegment = 0
-        panes.setAccessibilityLabel("Fusion 视图")
-        let header = NSStackView(views: [panes])
-        header.alignment = .centerY
-        header.edgeInsets = NSEdgeInsets(top: 6, left: 13, bottom: 6, right: 13)
         let container = NSView()
         let browserView = browser.view
         browserView.isHidden = true
@@ -64,35 +91,27 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 pane.bottomAnchor.constraint(equalTo: container.bottomAnchor)
             ])
         }
-        let separator = NSBox()
-        separator.boxType = .separator
-        let stack = NSStackView(views: [header, separator, container])
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 0
-        NSLayoutConstraint.activate([header, separator, container].map { child in
-            child.widthAnchor.constraint(equalTo: stack.widthAnchor)
-        })
-        container.setContentHuggingPriority(.defaultLow, for: .vertical)
-        return stack
+        return container
     }
 
-    @objc private func selectPane() {
-        browsing = panes.selectedSegment == 1
+    private func updatePaneVisibility() {
         webView?.isHidden = browsing
         browser.view.isHidden = !browsing
-        if browsing { browser.focusAddress() }
-        else { window?.makeFirstResponder(webView) }
+        if browsing {
+            browser.focusAddress()
+        } else {
+            window?.makeFirstResponder(webView)
+        }
     }
 
     @objc private func showWorkspace() {
-        panes.selectedSegment = 0
-        selectPane()
+        browsing = false
+        updatePaneVisibility()
     }
 
     @objc private func showBrowser() {
-        panes.selectedSegment = 1
-        selectPane()
+        browsing = true
+        updatePaneVisibility()
     }
 
     @objc private func newConversation() {
@@ -100,6 +119,11 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         if let target = URL(string: "/conversations/new", relativeTo: startURL) {
             webView?.load(URLRequest(url: target))
         }
+    }
+
+    @objc private func openCommandPalette() {
+        showWorkspace()
+        webView?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('fusion:command-palette'));")
     }
 
     private func installMenu() {
@@ -130,14 +154,59 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         main.addItem(viewItem)
         let view = NSMenu(title: "查看")
         viewItem.submenu = view
+        view.addItem(withTitle: "命令面板", action: #selector(openCommandPalette), keyEquivalent: "p").target = self
+        view.addItem(.separator())
         view.addItem(withTitle: "返回", action: #selector(goBack), keyEquivalent: "[").target = self
         view.addItem(withTitle: "前进", action: #selector(goForward), keyEquivalent: "]").target = self
         view.addItem(withTitle: "刷新", action: #selector(reload), keyEquivalent: "r").target = self
         view.addItem(.separator())
-        view.addItem(withTitle: "显示工作台", action: #selector(showWorkspace), keyEquivalent: "1").target = self
-        view.addItem(withTitle: "打开浏览器地址栏", action: #selector(showBrowser), keyEquivalent: "l").target = self
+        view.addItem(withTitle: "返回工作台", action: #selector(showWorkspace), keyEquivalent: "1").target = self
+        view.addItem(withTitle: "打开内置浏览器", action: #selector(showBrowser), keyEquivalent: "l").target = self
         view.addItem(withTitle: "用系统浏览器打开", action: #selector(openInBrowser), keyEquivalent: "").target = self
         NSApp.mainMenu = main
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "fusionWindow", let payload = message.body as? [String: Any],
+              let action = payload["action"] as? String else { return }
+        switch action {
+        case "drag":
+            if let event = NSApp.currentEvent {
+                window?.performDrag(with: event)
+            }
+        case "zoom":
+            window?.performZoom(nil)
+        case "appearance":
+            let preference = payload["preference"] as? String ?? "system"
+            if preference == "dark" {
+                window?.appearance = NSAppearance(named: .darkAqua)
+            } else if preference == "light" {
+                window?.appearance = NSAppearance(named: .aqua)
+            } else {
+                window?.appearance = nil
+            }
+            if let hex = payload["background"] as? String, let color = Self.color(fromHex: hex) {
+                window?.backgroundColor = color
+            }
+        case "openBrowser":
+            if let raw = payload["url"] as? String, let url = URL(string: raw) {
+                showBrowser()
+                browser.open(url)
+            } else {
+                showBrowser()
+            }
+        default:
+            break
+        }
+    }
+
+    private static func color(fromHex hex: String) -> NSColor? {
+        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+        guard cleaned.count == 6, let value = UInt64(cleaned, radix: 16) else { return nil }
+        let r = CGFloat((value >> 16) & 0xFF) / 255.0
+        let g = CGFloat((value >> 8) & 0xFF) / 255.0
+        let b = CGFloat(value & 0xFF) / 255.0
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
     }
 
     @objc private func goBack() {

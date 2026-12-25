@@ -17,7 +17,22 @@ import { attachmentFile } from './attachments.mjs';
 import { AcpConnection } from './xpressclaw-acp.mjs';
 
 const activeProcesses = new Map(); // delegationId -> ChildProcess
+const activeSteerHandlers = new Map(); // delegationId -> async (prompt, images) => boolean
 const completionWaiters = new Map(); // delegationId -> Set<resolve>
+
+export function canSteerDelegation(delegationId) {
+	return Boolean(delegationId && activeSteerHandlers.has(delegationId));
+}
+
+export async function steerDelegation(delegationId, prompt, images = []) {
+	const handler = delegationId ? activeSteerHandlers.get(delegationId) : null;
+	if (!handler) return false;
+	try {
+		return Boolean(await handler(prompt, images));
+	} catch {
+		return false;
+	}
+}
 
 export function normalizeWorkerId(raw) {
 	const v = String(raw || '').trim().toLowerCase();
@@ -124,7 +139,62 @@ function appendStep(delegation, step) {
 
 const doubaoStreams = new WeakMap();
 
+function cleanHeadline(raw, max = 96) {
+	const line = String(raw || '')
+		.replace(/\*\*([^*]+)\*\*/g, '$1')
+		.replace(/`([^`]+)`/g, '$1')
+		.split(/\r?\n/)
+		.map((part) => part.trim())
+		.find(Boolean) || '';
+	return line.length > max ? line.slice(0, max - 1) + '…' : line;
+}
+
+function recordTimeline(delegation, kind, text, { replaceLastSame = false } = {}) {
+	const cleaned = cleanHeadline(text, kind === 'text' ? 240 : 110);
+	if (!cleaned) return;
+	const list = (delegation.timeline ??= []);
+	const last = list.at(-1);
+	if (replaceLastSame && last && last.kind === kind) {
+		last.text = cleaned;
+		last.at = nowIso();
+	} else if (!last || last.kind !== kind || last.text !== cleaned) {
+		list.push({ id: uid('tl'), kind, text: cleaned, at: nowIso() });
+		if (list.length > 24) list.splice(0, list.length - 24);
+	}
+	delegation.summary = cleaned;
+	delegation.currentActivity = cleaned;
+	delegation.updatedAt = nowIso();
+	const ws = store.state.workerState[delegation.workerId];
+	if (ws && ws.currentTaskId === delegation.id) ws.currentFocus = cleaned;
+	store.broadcastFusionEvent('delegation_update', delegation);
+}
+
+const INTERNAL_NOISE_TOOL_RE = /^(?:run\s+)?(?:system_message|user_input|internal_status|update_steps|manage_task|send_message|schedule)$/i;
+
+function summarizeActivityLabel(activity, status = 'running') {
+	const verb = status === 'completed' ? '已' : '正在';
+	const file = activity.paths?.[0] ? path.basename(activity.paths[0]) : '';
+	if (activity.categories?.includes('file_write')) return `${verb}修改 ${file || '文件'}`;
+	if (activity.categories?.includes('file_read')) return `${verb}读取 ${file || '文件'}`;
+	const rawCmd = String(activity.commands?.[0] || activity.tool || '').trim();
+	const looksLikeShell = activity.categories?.includes('command')
+		|| /\b(npm|npx|node|python3?|swiftc|git|rg|grep|find|ls|rm|mkdir|cp|curl|rsvg-convert|iconutil|playwright)\b|&&|\|\s|\//.test(rawCmd);
+	if (looksLikeShell) {
+		if (/playwright|test|jest|vitest|pytest/.test(rawCmd)) return `${verb}运行测试验证`;
+		if (/build|compile|swiftc|vite|tsc|svelte-check/.test(rawCmd)) return `${verb}构建与类型检查`;
+		if (/iconutil|rsvg-convert|sips/.test(rawCmd)) return `${verb}生成应用图标资源`;
+		if (/git\b/.test(rawCmd)) return `${verb}检查仓库状态`;
+		if (/\b(grep|rg|find|ls|cat|head|tail)\b/.test(rawCmd)) return `${verb}检索代码与目录`;
+		return `${verb}执行终端命令`;
+	}
+	if (activity.categories?.includes('web')) return `${verb}检索资料`;
+	if (activity.categories?.includes('plugin')) return `${verb}调用 ${activity.plugin || activity.tool || '工具'}`;
+	const cleanTool = String(activity.tool || '步骤').replace(/^Run\s+/i, '').slice(0, 40);
+	return `${verb}处理 ${cleanTool}`;
+}
+
 function recordWorkerTool(delegation, id, data, status) {
+	if (INTERNAL_NOISE_TOOL_RE.test(String(data?.tool || '').trim())) return;
 	const { activity, added } = upsertActivity(delegation, id, data, status, nowIso());
 	const title = activityTitle(activity);
 	if (added) {
@@ -137,7 +207,6 @@ function recordWorkerTool(delegation, id, data, status) {
 			ws.currentFocus = title;
 			ws.lastActivityAt = activity.updatedAt;
 		}
-		store.broadcastFusionEvent('delegation_update', delegation);
 	}
 	for (const command of activity.commands) {
 		if (!delegation.commandsRun.includes(command)) delegation.commandsRun.push(command);
@@ -147,7 +216,8 @@ function recordWorkerTool(delegation, id, data, status) {
 			if (!delegation.changedFiles.includes(file)) delegation.changedFiles.push(file);
 		}
 	}
-	delegation.currentActivity = title;
+	const headline = summarizeActivityLabel(activity, status);
+	recordTimeline(delegation, 'step', headline, { replaceLastSame: status !== 'completed' });
 	store.scheduleSave();
 }
 
@@ -188,34 +258,39 @@ function handleAntigravityLine(delegation, rawLine) {
 			if (ws && !delegation.isolatedReview && !delegation.conversationId) ws.sessionId = su.conversation_id;
 		}
 		const stepType = String(su.step_type || '');
-		if (su.text_delta) {
-			delegation.output += su.text_delta;
+		const textChunk = su.text_delta || (stepType === 'agent_response' && typeof su.text === 'string' && !delegation.output.includes(su.text) ? su.text : '');
+		if (textChunk) {
+			delegation.output += textChunk;
 			delegation.updatedAt = nowIso();
 			store.broadcastFusionEvent('delegation_delta', {
 				id: delegation.id,
 				workerId: delegation.workerId,
-				delta: su.text_delta,
+				delta: textChunk,
 			});
 		}
 		if (su.thought_delta || stepType.includes('thought') || stepType.includes('thinking')) {
+			const thoughtText = cleanHeadline(su.summary || su.thought_delta || '', 120);
+			if (thoughtText) {
+				delegation.latestThought = thoughtText;
+				recordTimeline(delegation, 'thought', thoughtText, { replaceLastSame: true });
+			}
 			appendStep(delegation, {
 				kind: 'thought',
-				title: 'Antigravity 正在深度思考',
+				title: thoughtText || 'Antigravity 正在深度思考',
 				detail: su.thought_delta || su.summary || stepType,
 			});
-		} else if (su.tool_name || su.tool_info || (stepType && !['user_input', 'agent_response'].includes(stepType))) {
+		} else if (su.tool_name || su.tool_info || (stepType && !['user_input', 'agent_response', 'system_message'].includes(stepType))) {
 			const tool = su.tool_info || {};
 			const name = tool.name || su.tool_name || stepType;
-			const data = describeActivity({
-				name, server: tool.server || su.server, args: tool.parameters || su.args,
-				command: su.command, files: su.path ? [su.path] : [],
-			});
-			recordWorkerTool(delegation, 'agy:' + (su.step_index ?? su.id ?? delegation.toolCalls), data, statusFrom(su.state));
+			if (!/^(system_message|user_input)$/i.test(String(name || ''))) {
+				const data = describeActivity({
+					name, server: tool.server || su.server, args: tool.parameters || su.args,
+					command: su.command, files: su.path ? [su.path] : [],
+				});
+				recordWorkerTool(delegation, 'agy:' + (su.step_index ?? su.id ?? delegation.toolCalls), data, statusFrom(su.state));
+			}
 		} else if (stepType === 'agent_response' && su.state === 'ACTIVE') {
-			delegation.currentActivity = '正在生成回复与结论';
-			const ws = store.state.workerState[delegation.workerId];
-			if (ws) ws.currentFocus = delegation.currentActivity;
-			store.broadcastFusionEvent('delegation_update', delegation);
+			recordTimeline(delegation, 'status', '正在整理回复与结论', { replaceLastSame: true });
 		}
 		if (su.usage) {
 			delegation.usage = su.usage;
@@ -224,9 +299,10 @@ function handleAntigravityLine(delegation, rawLine) {
 		const res = parsed.result;
 		if (res.conversation_id) {
 			delegation.nativeSessionId = res.conversation_id;
-			rememberBackgroundSession(delegation.workerId, delegation.nativeSessionId);
+			if (!delegation.syncToAntigravityDesktop) rememberBackgroundSession(delegation.workerId, delegation.nativeSessionId);
 		}
-		if (res.response && !delegation.output.trim()) delegation.output = res.response;
+		const fallbackText = res.response || res.text || res.output || res.final_response || '';
+		if (fallbackText && !delegation.output.trim()) delegation.output = String(fallbackText);
 		if (res.usage) delegation.usage = res.usage;
 		if (res.status && res.status !== 'SUCCESS') {
 			delegation.error = res.error || `状态: ${res.status}`;
@@ -270,9 +346,14 @@ function handleDoubaoLine(delegation, rawLine) {
 				delta: delta.text,
 			});
 		} else if (delta?.type === 'thinking_delta' && delta.thinking) {
+			const summary = cleanHeadline(delta.thinking, 110);
+			if (summary) {
+				delegation.latestThought = summary;
+				recordTimeline(delegation, 'thought', summary, { replaceLastSame: true });
+			}
 			appendStep(delegation, {
 				kind: 'thought',
-				title: 'DeepSeek V4.1 Flash 正在思考',
+				title: summary || 'DeepSeek V4.1 Flash 正在思考',
 				detail: delta.thinking.slice(0, 200),
 			});
 		} else if (parsed.event.type === 'content_block_start' && parsed.event.content_block?.type === 'tool_use') {
@@ -399,9 +480,10 @@ export function waitForDelegation(delegationId, timeoutMs = 300_000) {
 	});
 }
 
-export function cancelDelegation(delegationId) {
+export function cancelDelegation(delegationId, { silent = false } = {}) {
 	const delegation = store.state.delegations.find((d) => d.id === delegationId);
 	if (!delegation) return null;
+	activeSteerHandlers.delete(delegationId);
 	const child = activeProcesses.get(delegationId);
 	if (child) {
 		try {
@@ -434,7 +516,7 @@ export function cancelDelegation(delegationId) {
 			work_id: delegation.id,
 		});
 		store.bumpRevision('tasks', 'agents', 'conversations');
-		if (delegation.conversationId && !delegation.isolatedReview && !delegation.canvasOnly) store.addConversationMessage({
+		if (!silent && delegation.conversationId && !delegation.isolatedReview && !delegation.canvasOnly) store.addConversationMessage({
 			conversationId: delegation.conversationId, senderId: delegation.workerId, senderName: delegation.workerTitle,
 			content: '已取消本次执行。', messageType: 'status_cancelled', linkedTaskId: delegation.id, metadata: reportMetadata(delegation),
 		});
@@ -514,6 +596,7 @@ export async function dispatchToWorker({
 	scopedSessionId = null,
 	parentDelegationId = null,
 	syncToCodex = false,
+	syncToAntigravityDesktop = false,
 	onResumeConflict = null,
 	nativeTurnId = null,
 	images = [],
@@ -548,6 +631,7 @@ export async function dispatchToWorker({
 		...(parentDelegationId ? { parentDelegationId } : {}),
 		...(nativeTurnId ? { nativeTurnId } : {}),
 		...(syncToCodex ? { syncToCodex: true } : {}),
+		...(syncToAntigravityDesktop ? { syncToAntigravityDesktop: true } : {}),
 		...(offerPrompts ? { promptLibraryOffered: true } : {}),
 		title: title || String(prompt || '').trim().split(/\r?\n/)[0].slice(0, 64) || '子任务委派',
 		prompt: String(prompt || ''),
@@ -556,6 +640,9 @@ export async function dispatchToWorker({
 		effort: effectiveEffort,
 		status: 'running',
 		currentActivity: `正在启动 ${def.title}…`,
+		summary: `正在启动 ${def.title}…`,
+		latestThought: '',
+		timeline: [],
 		output: '',
 		error: null,
 		steps: [],
@@ -624,10 +711,18 @@ export async function dispatchToWorker({
 	const native = workerId === 'codex-worker' && nativeReasoning(delegation.model, delegation.effort);
 	const [gitBefore, advice] = await Promise.all([getWorkspaceGitSummary(workspace), isLead && !native ? quotaAdvice() : '']);
 	if (delegation.status === 'cancelled') return delegation;
+	const useAntigravityAcp = workerId === 'antigravity' && (images.length || syncToAntigravityDesktop);
+	let agySystemAppend = '';
 	if (isLead && workerId !== 'codex-worker') {
-		if (advice) fullPrompt += '\n\n本轮额度建议：' + advice;
-		// Non-Codex CLIs do not necessarily have an MCP client configured.
-		fullPrompt += '\n\n' + buildLeadToolPrompt(workerId, conversationId);
+		const parts = [];
+		if (useAntigravityAcp) parts.push(leadInstructions);
+		if (advice) parts.push('本轮额度建议：' + advice);
+		parts.push(buildLeadToolPrompt(workerId, conversationId));
+		if (useAntigravityAcp) {
+			agySystemAppend = parts.join('\n\n');
+		} else {
+			fullPrompt += '\n\n' + parts.join('\n\n');
+		}
 	}
 	const isChildDelegation = Boolean(conversationId && !isolatedReview && !canvasOnly && (!conversationTurnId || parentDelegationId));
 	const effectiveScopedSession = scopedSessionId ?? (resumeSession && isChildDelegation
@@ -643,8 +738,23 @@ export async function dispatchToWorker({
 		FUSION_TOOL: path.resolve(import.meta.dirname, 'mcp-server.mjs'),
 		FUSION_HUB_URL: 'http://127.0.0.1:' + (process.env.FUSION_PORT || 8935),
 	};
-	if (workerId === 'antigravity' && images.length) {
-		void runAntigravityImages(delegation, fullPrompt, images, resumeSessionId, env, gitBefore);
+	if (useAntigravityAcp) {
+		const useDesktopDir = Boolean(syncToAntigravityDesktop) && fs.existsSync(path.join(os.homedir(), '.gemini', 'antigravity'));
+		void runAntigravityAcp(delegation, fullPrompt, images, resumeSessionId, env, gitBefore, {
+			appDataDir: useDesktopDir ? 'antigravity' : 'antigravity-cli',
+			systemAppend: agySystemAppend,
+			onResumeConflict,
+			fallbackToCli: !images.length ? (fallbackPrompt) => start(agySystemAppend ? `${fallbackPrompt}\n\n${agySystemAppend}` : fallbackPrompt, null) : null,
+		});
+		return delegation;
+	}
+	if (workerId === 'codex-worker' && syncToCodex && !isolatedReview && !canvasOnly && process.env.FUSION_CODEX_APP_SERVER !== 'off') {
+		void runCodexAppServer(delegation, fullPrompt, images, resumeSessionId, env, gitBefore, {
+			advice,
+			native,
+			onResumeConflict,
+			fallbackToExec: (fallbackPrompt, resume) => start(fallbackPrompt, resume),
+		});
 		return delegation;
 	}
 
@@ -752,44 +862,81 @@ export async function dispatchToWorker({
 	return delegation;
 }
 
-async function runAntigravityImages(run, prompt, images, resumeSessionId, env, gitBefore) {
+async function runAntigravityAcp(run, prompt, images, resumeSessionId, env, gitBefore, { appDataDir = 'antigravity-cli', systemAppend = '', onResumeConflict = null, fallbackToCli = null } = {}) {
 	let sessionId;
 	let errorMessage;
-	const client = new AcpConnection(executables.agy, ['acp'], run.workspace, (event) => {
+	let thoughtBuf = '';
+	const acpArgs = ['acp', '--disable-telemetry', '--app-data-dir', appDataDir];
+	const client = new AcpConnection(executables.agy, acpArgs, run.workspace, (event) => {
 		if (event.sessionId !== sessionId || !client.promptActive) return;
 		const update = event.update;
 		if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
 			run.output += update.content.text;
+			run.updatedAt = nowIso();
 			store.broadcastFusionEvent('delegation_delta', { id: run.id, workerId: run.workerId, delta: update.content.text });
+		} else if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text') {
+			thoughtBuf += update.content.text;
+			const head = cleanHeadline(thoughtBuf, 110);
+			if (head) {
+				run.latestThought = head;
+				recordTimeline(run, 'thought', head, { replaceLastSame: true });
+			}
 		} else if (['tool_call', 'tool_call_update'].includes(update?.sessionUpdate) && update.toolCallId) {
-			recordWorkerTool(run, 'acp:' + update.toolCallId,
-				describeActivity({ name: update.title || 'ACP 工具', type: update.kind, files: update.locations?.map((item) => item.path) }),
-				statusFrom(update.status));
+			thoughtBuf = '';
+			const toolName = update.title || 'ACP 工具';
+			if (!INTERNAL_NOISE_TOOL_RE.test(String(toolName).trim())) {
+				recordWorkerTool(run, 'acp:' + update.toolCallId,
+					describeActivity({ name: toolName, type: update.kind, files: update.locations?.map((item) => item.path) }),
+					statusFrom(update.status));
+			}
 		}
 	}, () => activeProcesses.delete(run.id), env);
 	activeProcesses.set(run.id, client.child);
+	let startedPrompt = false;
+	let promptToSend = prompt;
 	try {
 		const init = await client.request('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'fusion', version: '1.0.0' } });
-		if (!init.agentCapabilities?.promptCapabilities?.image) throw new Error('当前 Antigravity CLI 未声明图片能力。');
-		const load = resumeSessionId && init.agentCapabilities.loadSession;
-		const session = await client.request(load ? 'session/load' : 'session/new', {
-			cwd: run.workspace, mcpServers: [], ...(load ? { sessionId: resumeSessionId } : {}),
-		});
-		sessionId = load ? resumeSessionId : session.sessionId;
+		if (images.length && !init.agentCapabilities?.promptCapabilities?.image) throw new Error('当前 Antigravity CLI 未声明图片能力。');
+		const supportsSystemAppend = Boolean(init.agentCapabilities?._meta?.antigravity?.systemPrompt?.append);
+		const sessionMeta = supportsSystemAppend && systemAppend
+			? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
+			: {};
+		if (systemAppend && !supportsSystemAppend) {
+			promptToSend = `${promptToSend}\n\n${systemAppend}`;
+		}
+		let session = null;
+		if (resumeSessionId && init.agentCapabilities?.loadSession) {
+			try {
+				session = await client.request('session/load', { cwd: run.workspace, mcpServers: [], sessionId: resumeSessionId, ...sessionMeta });
+				sessionId = resumeSessionId;
+			} catch {
+				if (onResumeConflict) {
+					const fallback = onResumeConflict();
+					promptToSend = systemAppend && !supportsSystemAppend ? `${fallback}\n\n${systemAppend}` : fallback;
+				}
+				session = await client.request('session/new', { cwd: run.workspace, mcpServers: [], ...sessionMeta });
+				sessionId = session.sessionId;
+			}
+		} else {
+			session = await client.request('session/new', { cwd: run.workspace, mcpServers: [], ...sessionMeta });
+			sessionId = session.sessionId;
+		}
 		if (!sessionId) throw new Error('Antigravity 没有返回原生会话编号。');
 		run.nativeSessionId = sessionId;
-		rememberBackgroundSession(run.workerId, sessionId);
+		run.antigravityAppDataDir = appDataDir;
+		if (appDataDir !== 'antigravity') rememberBackgroundSession(run.workerId, sessionId);
 		client.sessionId = sessionId;
+		const desiredMode = run.isolatedReview || run.canvasOnly ? 'plan' : 'auto';
 		const mode = session.configOptions?.find((item) => item.category === 'mode');
-		if (mode && mode.currentValue !== 'auto') {
-			await client.request('session/set_config_option', { sessionId, configId: mode.id, value: 'auto' });
+		if (mode && mode.currentValue !== desiredMode) {
+			await client.request('session/set_config_option', { sessionId, configId: mode.id, value: desiredMode });
 		}
-		if (session.models?.currentModelId !== run.model) {
-			await client.request('session/set_model', { sessionId, modelId: run.model });
+		if (run.model && session.models?.currentModelId !== run.model) {
+			await client.request('session/set_model', { sessionId, modelId: run.model }).catch(() => {});
 		}
 		const effort = session.configOptions?.find((item) => item.category === 'thought_level');
 		if (effort && run.effort && !run.model.endsWith('-' + run.effort) && effort.options?.some((item) => item.value === run.effort)) {
-			await client.request('session/set_config_option', { sessionId, configId: effort.id, value: run.effort });
+			await client.request('session/set_config_option', { sessionId, configId: effort.id, value: run.effort }).catch(() => {});
 		}
 		client.onPermission = (id) => {
 			const req = client.permissions.get(id);
@@ -802,16 +949,273 @@ async function runAntigravityImages(run, prompt, images, resumeSessionId, env, g
 				client.answer(id, null);
 			}
 		};
-		appendStep(run, { kind: 'status', title: '已向 Antigravity 发送图片' });
+		recordTimeline(run, 'status', appDataDir === 'antigravity' ? '已连接 Antigravity 桌面版会话' : '已连接 Antigravity 会话');
+		startedPrompt = true;
 		client.promptActive = true;
-		await client.request('session/prompt', { sessionId, prompt: [
-			{ type: 'text', text: prompt },
+		const contentBlocks = [
+			{ type: 'text', text: promptToSend },
 			...images.map((image) => ({ type: 'image', mimeType: image.mime_type, data: fs.readFileSync(attachmentFile(image.id), 'base64') })),
-		] }, 15 * 60_000);
+		];
+		const response = await client.request('session/prompt', { sessionId, prompt: contentBlocks }, 25 * 60_000);
+		if (!run.output.trim() && typeof response?.text === 'string' && response.text.trim()) {
+			run.output = response.text;
+		}
 	} catch (error) {
 		errorMessage = error.message;
 	} finally {
 		client.close();
+	}
+	if (errorMessage && !startedPrompt && fallbackToCli && run.status !== 'cancelled') {
+		run.syncToAntigravityDesktop = false;
+		run.ephemeralContinuation = true;
+		run.error = null;
+		recordTimeline(run, 'status', '桌面版连接受限，已自动回退到 CLI 模式继续');
+		fallbackToCli(onResumeConflict ? onResumeConflict() : prompt);
+		return;
+	}
+	if (run.status !== 'cancelled') await finalizeDelegation(run, { code: errorMessage ? 1 : 0, errorMessage, gitBefore });
+}
+
+async function runCodexAppServer(run, prompt, images, resumeSessionId, env, gitBefore, { advice = '', native = false, onResumeConflict = null, fallbackToExec = null } = {}) {
+	const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+	const configArgs = [];
+	if (!native) {
+		try {
+			configArgs.push(...proxyRunConfig(run.id, fs.readFileSync(path.join(home, 'config.toml'), 'utf8')));
+		} catch (error) {
+			if (error.code !== 'ENOENT') throw error;
+		}
+	}
+	if (run.conversationId) configArgs.push(...fusionToolConfig(run.id));
+	const child = spawn(appServerCodex, [...configArgs, 'app-server', '--listen', 'stdio://'], {
+		cwd: run.workspace,
+		env: { ...env, CODEX_THREAD_ID: '' },
+		stdio: ['pipe', 'pipe', 'pipe'],
+	});
+	activeProcesses.set(run.id, child);
+	const pending = new Map();
+	let nextId = 0;
+	let threadId = null;
+	let activeTurnId = null;
+	let startedTurn = false;
+	let completed = false;
+	let errorMessage = null;
+	let reasoningBuf = '';
+	let resolveTurn;
+	const turnDone = new Promise((resolve) => { resolveTurn = resolve; });
+
+	const finishTurn = (err = null) => {
+		if (completed) return;
+		completed = true;
+		if (err && !errorMessage) errorMessage = err;
+		resolveTurn();
+	};
+	const writeMsg = (payload) => {
+		if (!child.stdin.writable) throw new Error('Codex App Server 连接已关闭。');
+		child.stdin.write(JSON.stringify(payload) + '\n');
+	};
+	const rpc = (method, params, timeoutMs = 45_000) => new Promise((resolve, reject) => {
+		const id = ++nextId;
+		const timer = setTimeout(() => {
+			pending.delete(id);
+			reject(new Error(`Codex 请求超时 (${method})`));
+		}, timeoutMs);
+		pending.set(id, { resolve, reject, timer });
+		try {
+			writeMsg({ id, method, params });
+		} catch (err) {
+			clearTimeout(timer);
+			pending.delete(id);
+			reject(err);
+		}
+	});
+
+	const configuredIdle = Number(process.env.FUSION_WORKER_IDLE_MS);
+	const idleTimeoutMs = Number.isFinite(configuredIdle) ? configuredIdle : 15 * 60_000;
+	let idleTimer = null;
+	const resetIdle = () => {
+		if (!(idleTimeoutMs > 0)) return;
+		if (idleTimer) clearTimeout(idleTimer);
+		idleTimer = setTimeout(() => {
+			if (run.status !== 'running' || completed) return;
+			const mins = Math.max(1, Math.round(idleTimeoutMs / 60_000));
+			finishTurn(`Codex 连续 ${mins} 分钟无响应，已自动终止以防卡死。`);
+		}, idleTimeoutMs);
+		idleTimer.unref?.();
+	};
+	resetIdle();
+
+	const rl = readline.createInterface({ input: child.stdout });
+	rl.on('line', (line) => {
+		resetIdle();
+		let msg;
+		try { msg = JSON.parse(line); } catch { return; }
+		if (!msg.method && msg.id !== undefined) {
+			const call = pending.get(msg.id);
+			if (!call) return;
+			pending.delete(msg.id);
+			clearTimeout(call.timer);
+			if (msg.error) call.reject(new Error(msg.error.message || 'Codex 请求失败'));
+			else call.resolve(msg.result);
+			return;
+		}
+		if (msg.method && msg.id !== undefined) {
+			// Auto-answer server approval requests safely.
+			const cmdText = String(msg.params?.command || msg.params?.parsedCmd || msg.params?.reason || '');
+			const safe = !DESTRUCTIVE_PERMISSION.test(cmdText);
+			try {
+				if (msg.method === 'item/commandExecution/requestApproval' || msg.method === 'item/fileChange/requestApproval') {
+					writeMsg({ id: msg.id, result: { decision: safe ? 'acceptForSession' : 'decline' } });
+				} else if (msg.method === 'applyPatchApproval' || msg.method === 'execCommandApproval') {
+					writeMsg({ id: msg.id, result: { decision: safe ? 'approved_for_session' : 'abort' } });
+				} else {
+					writeMsg({ id: msg.id, error: { code: -32601, message: 'Unsupported interactive request in background turn.' } });
+				}
+			} catch {}
+			return;
+		}
+		const { method, params = {} } = msg;
+		if (threadId && params.threadId && params.threadId !== threadId) return;
+		if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
+			reasoningBuf = '';
+			run.output += params.delta;
+			run.updatedAt = nowIso();
+			store.broadcastFusionEvent('delegation_delta', { id: run.id, workerId: run.workerId, delta: params.delta });
+		} else if (method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
+			reasoningBuf += params.delta;
+			const head = cleanHeadline(reasoningBuf, 110);
+			if (head) {
+				run.latestThought = head;
+				recordTimeline(run, 'thought', head, { replaceLastSame: true });
+			}
+		} else if ((method === 'item/started' || method === 'item/completed') && params.item) {
+			const item = params.item;
+			if (item.type === 'agentMessage' && typeof item.text === 'string' && item.text.trim()) {
+				const prev = run.output || '';
+				if (!prev.endsWith(item.text)) {
+					run.output = prev && !item.text.startsWith(prev) ? `${prev}\n\n${item.text}` : item.text;
+					run.updatedAt = nowIso();
+				}
+			} else if (isToolItem(item)) {
+				reasoningBuf = '';
+				const eventId = 'codex:' + (item.id ?? item.call_id ?? run.toolCalls);
+				recordWorkerTool(run, eventId, itemActivity(item), statusFrom(item.status, method === 'item/completed' ? 'completed' : 'running'));
+			}
+		} else if (method === 'turn/completed') {
+			const turn = params.turn || {};
+			if (activeTurnId && turn.id && turn.id !== activeTurnId) return;
+			if (turn.usage) run.usage = turn.usage;
+			const status = String(turn.status || '').toLowerCase();
+			if (status === 'failed' || turn.error) {
+				finishTurn(turn.error?.message || (typeof turn.error === 'string' ? turn.error : 'Codex 执行失败'));
+			} else if (status === 'interrupted' && run.status === 'cancelled') {
+				finishTurn(null);
+			} else {
+				finishTurn(null);
+			}
+		}
+	});
+	child.on('error', (err) => finishTurn(err.message));
+	child.on('close', (code) => {
+		for (const { reject, timer } of pending.values()) {
+			clearTimeout(timer);
+			reject(new Error('Codex App Server 已退出'));
+		}
+		pending.clear();
+		if (!completed) finishTurn(run.status === 'cancelled' ? null : (code ? `Codex 进程退出码 ${code}` : null));
+	});
+
+	const toInputs = (text, imgs) => [
+		...(text ? [{ type: 'text', text }] : []),
+		...(imgs ?? []).map((image) => ({ type: 'localImage', path: attachmentFile(image.id) })),
+	];
+	let promptToSend = prompt;
+	const developerInstructions = !native ? (advice ? leadInstructions + '\n本轮额度建议：' + advice : leadInstructions) : '';
+	try {
+		await rpc('initialize', { clientInfo: { name: 'fusion_lead', title: 'Fusion', version: '1.0' } }, 15_000);
+		writeMsg({ method: 'initialized', params: {} });
+		let threadRes;
+		if (resumeSessionId) {
+			try {
+				threadRes = await rpc('thread/resume', {
+					threadId: resumeSessionId,
+					cwd: run.workspace,
+					...(run.model ? { model: run.model } : {}),
+					approvalPolicy: 'never',
+					developerInstructions,
+					excludeTurns: true,
+				}, 20_000);
+				threadId = threadRes?.thread?.id || resumeSessionId;
+			} catch {
+				if (onResumeConflict) {
+					run.ephemeralContinuation = true;
+					run.syncToCodex = false;
+					promptToSend = onResumeConflict();
+				}
+				threadRes = await rpc('thread/start', {
+					cwd: run.workspace,
+					...(run.model ? { model: run.model } : {}),
+					approvalPolicy: 'never',
+					developerInstructions,
+					...(run.ephemeralContinuation ? { ephemeral: true } : {}),
+				}, 20_000);
+				threadId = threadRes?.thread?.id;
+			}
+		} else {
+			threadRes = await rpc('thread/start', {
+				cwd: run.workspace,
+				...(run.model ? { model: run.model } : {}),
+				approvalPolicy: 'never',
+				developerInstructions,
+			}, 20_000);
+			threadId = threadRes?.thread?.id;
+		}
+		if (!threadId) throw new Error('Codex 未返回原生会话编号。');
+		run.nativeSessionId = threadId;
+		if (run.syncToCodex) {
+			const conv = store.state.conversations.find((entry) => entry.id === run.conversationId);
+			if (conv && !conv.imported?.nativeThreadId) conv.codexThreadId = threadId;
+			if (!run.desktopLinked) {
+				promoteCodexThreadForDesktop(threadId, conv?.title || run.title);
+				run.desktopLinked = true;
+			}
+		}
+		const started = await rpc('turn/start', {
+			threadId,
+			input: toInputs(promptToSend, images),
+			cwd: run.workspace,
+			...(run.model ? { model: run.model } : {}),
+			...(run.effort ? { effort: run.effort } : {}),
+		}, 25_000);
+		activeTurnId = started?.turn?.id || null;
+		startedTurn = true;
+		recordTimeline(run, 'status', '已连接 Codex 原生会话');
+		if (activeTurnId) {
+			activeSteerHandlers.set(run.id, async (steerText, steerImages = []) => {
+				if (completed || !activeTurnId || !threadId || run.status !== 'running') return false;
+				await rpc('turn/steer', {
+					threadId,
+					expectedTurnId: activeTurnId,
+					input: toInputs(steerText, steerImages),
+				}, 15_000);
+				recordTimeline(run, 'status', '已原生注入你的新引导');
+				return true;
+			});
+		}
+		await turnDone;
+	} catch (err) {
+		errorMessage = err.message;
+	} finally {
+		if (idleTimer) clearTimeout(idleTimer);
+		activeSteerHandlers.delete(run.id);
+		activeProcesses.delete(run.id);
+		try { rl.close(); } catch {}
+		try { child.kill('SIGTERM'); } catch {}
+	}
+	if (errorMessage && !startedTurn && fallbackToExec && run.status !== 'cancelled') {
+		run.error = null;
+		fallbackToExec(prompt, resumeSessionId);
+		return;
 	}
 	if (run.status !== 'cancelled') await finalizeDelegation(run, { code: errorMessage ? 1 : 0, errorMessage, gitBefore });
 }

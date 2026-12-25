@@ -7,6 +7,7 @@ interface RenderContentOptions {
 	renderStructuredAgentMarkup?: boolean;
 	downloadAgentId?: string | null;
 	omitImages?: boolean;
+	localImagesOnly?: boolean;
 }
 
 // Root-relative application links are URLs, even inside an Agent reply.
@@ -136,6 +137,16 @@ function renderMarkdown(content: string, allowDetails = false, downloadAgentId?:
 function formatLinks(html: string, options: RenderContentOptions): string {
 	const template = document.createElement('template');
 	template.innerHTML = html;
+	if (options.localImagesOnly) {
+		for (const img of template.content.querySelectorAll<HTMLImageElement>('img')) {
+			const src = img.getAttribute('src') || '';
+			if (!src.startsWith('/api/fusion/attachments/')) {
+				img.remove();
+			} else {
+				img.loading = 'lazy';
+			}
+		}
+	}
 	const downloadPrefix = options.downloadAgentId ? environments.downloadUrl(options.downloadAgentId, '') : null;
 	for (const link of template.content.querySelectorAll<HTMLAnchorElement>('a[href]')) {
 		if (downloadPrefix && link.getAttribute('href')?.startsWith(downloadPrefix)) {
@@ -187,7 +198,7 @@ function writeCachedRender(key: string, value: string): void {
  */
 export function renderContent(content: string, options: RenderContentOptions = {}): string {
 	const cacheKey = content.length <= MAX_SINGLE_CACHE_ENTRY_CHARS
-		? `${options.openLinksInNewWindow ? 1 : 0}|${options.renderStructuredAgentMarkup ? 1 : 0}|${options.downloadAgentId ?? ''}|${options.omitImages ? 1 : 0}|${content}`
+		? `${options.openLinksInNewWindow ? 1 : 0}|${options.renderStructuredAgentMarkup ? 1 : 0}|${options.downloadAgentId ?? ''}|${options.omitImages ? 1 : 0}|${options.localImagesOnly ? 1 : 0}|${content}`
 		: null;
 	if (cacheKey !== null) {
 		const cached = readCachedRender(cacheKey);
@@ -265,7 +276,7 @@ export function renderContent(content: string, options: RenderContentOptions = {
 		ADD_ATTR: ['open'],
 	});
 
-	const formatted = options.openLinksInNewWindow || options.downloadAgentId ? formatLinks(result, options) : result;
+	const formatted = options.openLinksInNewWindow || options.downloadAgentId || options.localImagesOnly ? formatLinks(result, options) : result;
 	if (cacheKey !== null) writeCachedRender(cacheKey, formatted);
 	return formatted;
 }

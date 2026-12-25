@@ -72,7 +72,7 @@ install -m 644 "$ROOT_DIR/macos/Info.plist" "$CONTENTS/Info.plist"
   -c "Set :CFBundleName Fusion" \
   -c "Set :CFBundleShortVersionString $VERSION" \
   -c "Add :CFBundleVersion string $VERSION" \
-  -c "Add :CFBundleIconFile string Fusion.icns" \
+  -c "Set :CFBundleIconFile Fusion.icns" \
   -c "Add :LSMinimumSystemVersion string $TARGET_OS" "$CONTENTS/Info.plist"
 plutil -lint "$CONTENTS/Info.plist"
 
