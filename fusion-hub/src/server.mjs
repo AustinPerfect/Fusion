@@ -440,10 +440,17 @@ const server = http.createServer(async (req, res) => {
 		}
 
 		if (pathname === '/api/health') {
+			const activeDelegations = store.state.delegations.filter((d) => ['queued', 'running'].includes(d.status)).length;
+			const activeTurns = Object.values(store.state.chatRooms || {}).reduce(
+				(sum, room) => sum + (room?.turns || []).filter((t) => ['queued', 'running'].includes(t.status)).length,
+				0,
+			);
 			return sendJson(res, 200, {
 				status: 'ok',
 				version,
 				release: releaseName,
+				pid: process.pid,
+				active_runs: activeDelegations + activeTurns,
 				build: 'local',
 				git_hash: 'fusion',
 				capabilities: ['conversation-images', 'scoped-model-activity', 'dynamic-codex-catalog', 'in-chat-delegation', 'account-quotas', 'smart-detection', 'desktop-continuation-sync', 'native-reasoning', 'plan-aware-routing'],

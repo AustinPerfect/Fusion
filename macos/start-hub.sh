@@ -19,11 +19,44 @@ if [[ ! "$FUSION_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( FUSION_PORT > 65535 )); the
   exit 1
 fi
 BASE="http://127.0.0.1:$FUSION_PORT"
+health() {
+  /usr/bin/curl --noproxy '*' -fsS --max-time 0.8 "$BASE/api/health" 2>/dev/null || true
+}
 ready() {
   local response
-  response="$(/usr/bin/curl --noproxy '*' -fsS --max-time 0.6 "$BASE/api/health" 2>/dev/null)" &&
-    [[ "$response" == *'"status":"ok"'* && "$response" == *'"git_hash":"fusion"'* ]]
+  response="$(health)"
+  [[ "$response" == *'"status":"ok"'* && "$response" == *'"git_hash":"fusion"'* ]]
 }
+
+# If an older Fusion Hub is running idle on this port, smoothly restart into the bundled version.
+EXISTING_HEALTH="$(health)"
+if [[ "$EXISTING_HEALTH" == *'"status":"ok"'* && "$EXISTING_HEALTH" == *'"git_hash":"fusion"'* ]]; then
+  SHOULD_RESTART="$("$NODE" -e '
+    const fs = require("node:fs");
+    try {
+      const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const live = JSON.parse(process.argv[2]);
+      const sameVersion = live.version === pkg.version && live.release === pkg.releaseName;
+      const busy = Number(live.active_runs || 0) > 0;
+      process.stdout.write(!sameVersion && !busy ? "yes" : "no");
+    } catch { process.stdout.write("no"); }
+  ' "$RESOURCES/fusion-hub/package.json" "$EXISTING_HEALTH" 2>/dev/null || echo no)"
+  if [[ "$SHOULD_RESTART" == "yes" ]]; then
+    OLD_PIDS="$(/usr/sbin/lsof -ti "tcp:$FUSION_PORT" -sTCP:LISTEN 2>/dev/null || true)"
+    if [[ -n "$OLD_PIDS" ]]; then
+      for pid in $OLD_PIDS; do
+        CMD="$(/bin/ps -p "$pid" -o command= 2>/dev/null || true)"
+        if [[ "$CMD" == *"fusion-hub/src/server.mjs"* ]]; then
+          kill -TERM "$pid" 2>/dev/null || true
+        fi
+      done
+      for _ in {1..16}; do
+        if ! ready; then break; fi
+        sleep 0.2
+      done
+    fi
+  fi
+fi
 
 if ! ready; then
   mkdir -p "$FUSION_DATA_DIR"
