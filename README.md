@@ -21,7 +21,10 @@ English · [简体中文](README.zh-CN.md)
 <br />
 
 <p align="center">
-  <img src="docs/images/hero-dark-en.png" alt="Fusion multi-model collaboration workspace showing Codex, Gemini 4 Neon, and DeepSeek V4.1 Flash working together in one thread" width="100%" />
+  <img src="docs/images/demo.gif" alt="Fusion interactive walkthrough: multi-model collaboration across Codex, Gemini 4 Neon & DeepSeek V4.1 Flash, Command Palette, Live Preview Browser, and instant theme switching" width="100%" />
+</p>
+<p align="center">
+  <em>11-second walkthrough: Multi-model thread (Codex + Gemini 4 Neon + DeepSeek) · ⌘P Command Palette · Built-in Preview Browser · Instant Light/Dark Themes</em>
 </p>
 
 ---
@@ -62,13 +65,15 @@ If you already pay for **ChatGPT / Codex**, **Google Antigravity (Gemini)**, **C
 
 <table>
   <tr>
-    <td width="50%">
+    <td width="50%" align="center">
       <img src="docs/images/hero-light-en.png" alt="Fusion Claude Warm Paper light theme welcome screen in English" />
-      <p align="center"><sub><b>Claude Warm Paper (Light)</b> — Editorial welcome cockpit & unified vector brand</sub></p>
+      <br />
+      <em><strong>Claude Warm Paper (Light)</strong> — Editorial welcome cockpit &amp; unified vector brand</em>
     </td>
-    <td width="50%">
+    <td width="50%" align="center">
       <img src="docs/images/theme-linear-dark-en.png" alt="Fusion Linear Geek dark theme welcome screen in English" />
-      <p align="center"><sub><b>Linear Geek (Dark)</b> — High-contrast engineering cockpit & ⌘P command palette</sub></p>
+      <br />
+      <em><strong>Linear Geek (Dark)</strong> — High-contrast engineering cockpit &amp; ⌘P command palette</em>
     </td>
   </tr>
 </table>

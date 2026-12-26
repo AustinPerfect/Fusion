@@ -21,7 +21,10 @@
 <br />
 
 <p align="center">
-  <img src="docs/images/hero-dark.png" alt="Fusion 多模型协同工作台：Codex、Gemini 4 Neon 与 DeepSeek V4.1 Flash 在同一对话中分工协作" width="100%" />
+  <img src="docs/images/demo.gif" alt="Fusion 实机演示：多模型同对话协作（Codex + Gemini 4 Neon + DeepSeek）、⌘P 命令面板、内置预览浏览器与一键换主题" width="100%" />
+</p>
+<p align="center">
+  <em>11 秒实机演示：Codex + Gemini 4 Neon + DeepSeek 同对话协作 · ⌘P 命令面板 · 内置预览浏览器（自动识别本机 Dev Server）· 一键切换浅色/深色主题</em>
 </p>
 
 ---
@@ -64,13 +67,15 @@
 
 <table>
   <tr>
-    <td width="50%">
+    <td width="50%" align="center">
       <img src="docs/images/hero-light.png" alt="Fusion Claude 暖纸浅色主题欢迎页" />
-      <p align="center"><sub><b>Claude 暖纸（浅色）</b> — 温润编辑风欢迎页与全新矢量 Logo</sub></p>
+      <br />
+      <em><strong>Claude 暖纸（浅色）</strong> — 温润编辑风欢迎页与全新矢量 Logo</em>
     </td>
-    <td width="50%">
+    <td width="50%" align="center">
       <img src="docs/images/theme-linear-dark.png" alt="Fusion Linear 极客暗色主题欢迎页" />
-      <p align="center"><sub><b>Linear 极客（暗色）</b> — 高对比工程工作台与 ⌘P 命令面板</sub></p>
+      <br />
+      <em><strong>Linear 极客（暗色）</strong> — 高对比工程工作台与 ⌘P 命令面板</em>
     </td>
   </tr>
 </table>
