@@ -14,7 +14,7 @@
 [![License](https://img.shields.io/github/license/AustinPerfect/Fusion?style=flat-square&color=0f766e)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/AustinPerfect/Fusion?style=flat-square&color=f59e0b)](https://github.com/AustinPerfect/Fusion/stargazers)
 
-**[⬇️ 下载 macOS 安装包（Latest DMG）](https://github.com/AustinPerfect/Fusion/releases/latest)** · [快速开始](#快速开始) · [智能省额度调度](#智能省额度调度) · [从源码启动](#从源码安装和启动)
+**[⬇️ 下载 macOS 安装包（Latest DMG）](https://github.com/AustinPerfect/Fusion/releases/latest)** · [快速开始](#快速开始) · [智能省额度调度](#2-智能检测与省额度路由) · [从源码启动](#方式二从源码安装和启动)
 
 </div>
 
@@ -54,6 +54,13 @@
 - **双模型独立复核**：在输入框一键发起「双模型核对」，由 Antigravity 与 DeepSeek 分别独立检查，Codex 按「推荐结论 / 一致意见 / 分歧与判断 / 待验证事项」结构化回写本对话。
 - **完整工程工具链**：对话级多模型用量与 Token/缓存统计、顶部 Git 改动 Diff 审阅、内置预览分屏、`⌘K` 全文搜索（标题 / 项目 / 笔记 / 消息正文）、置顶、分支对话与一键导出 Markdown。
 
+<p align="center">
+  <img src="docs/images/hero-dark.png" alt="Fusion 同对话多模型协作实景：Gemini 4 Neon、DeepSeek V4.1 Flash 与 GPT-6.2 Sol 在同一线程分工并汇总" width="100%" />
+</p>
+<p align="center">
+  <em><strong>同一条对话，三个模型协同</strong> — Gemini 4 Neon 负责样式与对比度审计、DeepSeek V4.1 Flash 补齐并发单测、GPT-6.2 Sol 汇总验收并留存完整活动轨迹。</em>
+</p>
+
 ### 2. 智能检测与省额度路由
 - 本机只读查询 **Codex App Server**（`account/rateLimits/read`）和 **Antigravity CLI**（`agy usage --json`），零额外分类模型开销。
 - 在「额度与积分 → 模型调度」核对 ChatGPT 套餐并打开「智能检测」：平时自动把翻译、润色、批量整理分流给 DeepSeek，复杂架构与调试留在主控；触发换模时在输入框单行说明原因，并支持一键「沿用原主控」。
@@ -87,7 +94,14 @@
 ### 方式一：直接安装 macOS 应用（推荐）
 1. 前往 **[GitHub Releases](https://github.com/AustinPerfect/Fusion/releases/latest)** 下载最新版 DMG（macOS 14+ Apple 芯片，本地临时签名预览版）。
 2. 把 `Fusion.app` 拖入 **应用程序（Applications）** 打开即可——内置 Node.js、前端与本机 Hub，升级安装后自动检测并切换到新版 Hub。
-3. 提前在本机安装并登录你要使用的 CLI：
+3. 提前在本机安装并登录**任意一个**你常用的 CLI 即可开始（不必三个全装，只装了 Codex 或 Claude Code 也能直接用，其余节点随时按需接入）：
+
+> [!TIP]
+> **macOS 首次打开提示（未公证预览版）**：若系统提示“无法验证开发者”或“应用已损坏”，拖入 `/Applications` 后在终端执行一次下方命令即可正常打开（或在「系统设置 → 隐私与安全性」点击「仍要打开」）：
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Fusion.app
+> ```
+> **纯本机运行，零中转、不收 API Key**：所有对话历史、项目索引与登录态全部留在本机，无遥测上报。
 
 | 来源 | CLI 命令 | 用途 |
 | :--- | :--- | :--- |

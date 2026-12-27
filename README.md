@@ -14,7 +14,7 @@ English · [简体中文](README.zh-CN.md)
 [![License](https://img.shields.io/github/license/AustinPerfect/Fusion?style=flat-square&color=0f766e)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/AustinPerfect/Fusion?style=flat-square&color=f59e0b)](https://github.com/AustinPerfect/Fusion/stargazers)
 
-**[⬇️ Download macOS App (Latest DMG)](https://github.com/AustinPerfect/Fusion/releases/latest)** · [Quick Start](#quick-start) · [Smart Quota Routing](#smart-quota--credit-routing) · [Run from Source](#run-from-source)
+**[⬇️ Download macOS App (Latest DMG)](https://github.com/AustinPerfect/Fusion/releases/latest)** · [Quick Start](#quick-start) · [Smart Quota Routing](#2-smart-quota--credit-routing) · [Run from Source](#option-2-run-from-source)
 
 </div>
 
@@ -52,6 +52,13 @@ If you already pay for **ChatGPT / Codex**, **Google Antigravity (Gemini)**, **C
 - **Built-in Dual-Model Review**: Trigger an independent second opinion from **Antigravity + DeepSeek** directly from the composer; Codex synthesizes recommendations, consensus, disagreements, and items to verify back into the thread.
 - **Per-conversation metrics**: Inspect runs, tool calls, changed files, and token/cache usage broken down by model, plus one-click **Export Markdown**, **Pin**, **Fork Thread**, and `⌘K` full-text search across titles, notes, and messages.
 
+<p align="center">
+  <img src="docs/images/hero-dark-en.png" alt="Multi-model collaboration inside one Fusion thread: Gemini 4 Neon, DeepSeek V4.1 Flash, and GPT-6.2 Sol reporting back together" width="100%" />
+</p>
+<p align="center">
+  <em><strong>One thread, three models</strong> — Gemini 4 Neon polishes UI, DeepSeek V4.1 Flash adds edge-case tests, and GPT-6.2 Sol integrates &amp; verifies everything in one timeline.</em>
+</p>
+
 ### 2. Smart Quota & Credit Routing
 - Reads local quota read-only via **Codex App Server** (`account/rateLimits/read`) and **Antigravity CLI** (`agy usage --json`) — no extra LLM classifier calls.
 - Automatically shifts lightweight text tasks (translation, proofreading, summaries) to **DeepSeek** or lighter GPT tiers when your Plus/Pro window runs low, explains *why* inline right above the composer, and lets you override with one click.
@@ -85,7 +92,14 @@ If you already pay for **ChatGPT / Codex**, **Google Antigravity (Gemini)**, **C
 ### Option 1: macOS App (Recommended)
 1. Download the latest DMG from **[GitHub Releases](https://github.com/AustinPerfect/Fusion/releases/latest)** (macOS 14+ Apple Silicon, ad-hoc signed preview build).
 2. Drag `Fusion.app` into **Applications** and open it. Fusion bundles Node.js, the frontend, and the local Hub — no extra build needed.
-3. Make sure at least one local CLI you want to use is installed and signed in:
+3. Make sure **at least one** local CLI you already use is installed and signed in (you don't need all three — start with just Codex, Antigravity, or Claude Code and add others anytime):
+
+> [!TIP]
+> **First launch on macOS (ad-hoc signed build)**: Because preview releases are not yet Apple-notarized, macOS Gatekeeper may warn on first open. Run this once after dragging to `/Applications` (or choose **System Settings → Privacy & Security → Open Anyway**):
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Fusion.app
+> ```
+> **Local-first & private**: Zero cloud proxy, zero extra API keys, zero telemetry — Fusion talks directly to the CLIs already signed in on your Mac.
 
 | Provider | CLI Command | Capabilities |
 | :--- | :--- | :--- |
