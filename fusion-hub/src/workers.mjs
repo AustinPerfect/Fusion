@@ -18,7 +18,94 @@ import { attachmentFile } from './attachments.mjs';
 import { AcpConnection } from './xpressclaw-acp.mjs';
 import { antigravityProjects, localRoot } from './project-sources.mjs';
 
-const activeProcesses = new Map(); // delegationId -> ChildProcess
+const activeProcesses = new Map();
+const pendingApprovals = new Map();
+
+export function registerPendingApproval(run, req, answerFn, { timeoutMs = 5 * 60_000 } = {}) {
+	const id = 'apr_' + crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+	const rawInput = req?.rawInput && typeof req.rawInput === 'object' ? req.rawInput : {};
+	const command = String(
+		rawInput.command || rawInput.CommandLine || rawInput.cmd || rawInput.path || rawInput.Path || req?.description || ''
+	).trim().slice(0, 1200);
+	const options = (Array.isArray(req?.options) ? req.options : []).map((opt) => ({
+		optionId: String(opt?.optionId || ''),
+		name: String(opt?.name || opt?.kind || 'Confirm'),
+		kind: String(opt?.kind || ''),
+	})).filter((opt) => opt.optionId);
+	const now = Date.now();
+	const approval = {
+		id,
+		delegationId: run.id,
+		worker: run.workerId,
+		model: run.model,
+		title: String(req?.title || '工具执行确认').trim().slice(0, 200),
+		kind: String(req?.kind || 'tool'),
+		command,
+		options,
+		status: 'pending',
+		createdAt: new Date(now).toISOString(),
+		expiresAt: new Date(now + timeoutMs).toISOString(),
+	};
+	const timer = setTimeout(() => {
+		const entry = pendingApprovals.get(id);
+		if (!entry) return;
+		pendingApprovals.delete(id);
+		if (run.pendingApproval?.id === id) {
+			run.pendingApproval = { ...approval, status: 'expired' };
+		}
+		recordTimeline(run, 'status', `审批已超时：${approval.title}`);
+		store.bumpRevision('conversations', 'tasks');
+		try { answerFn(null); } catch {}
+	}, timeoutMs);
+	timer.unref?.();
+	pendingApprovals.set(id, { run, approval, answerFn, timer });
+	run.pendingApproval = approval;
+	run.currentActivity = `等待确认：${approval.title}`;
+	recordTimeline(run, 'status', `等待你确认操作：${approval.title}`);
+	store.bumpRevision('conversations', 'tasks');
+	return approval;
+}
+
+export function resolvePendingApproval(approvalId, { optionId = null, decision = null } = {}) {
+	const entry = pendingApprovals.get(approvalId);
+	if (!entry) return null;
+	pendingApprovals.delete(approvalId);
+	clearTimeout(entry.timer);
+	const { run, approval, answerFn } = entry;
+	let chosen = typeof optionId === 'string' && optionId ? optionId : null;
+	if (!chosen && decision === 'allow') {
+		chosen = approval.options.find((o) => o.kind === 'allow_once')?.optionId
+			|| approval.options.find((o) => o.kind.startsWith('allow'))?.optionId
+			|| approval.options[0]?.optionId
+			|| null;
+	} else if (!chosen && decision === 'deny') {
+		chosen = approval.options.find((o) => o.kind === 'reject_once')?.optionId
+			|| approval.options.find((o) => o.kind.startsWith('reject'))?.optionId
+			|| null;
+	}
+	const chosenOption = approval.options.find((o) => o.optionId === chosen);
+	const approved = Boolean(chosen && (!chosenOption || !chosenOption.kind.startsWith('reject')));
+	if (run.pendingApproval?.id === approvalId) {
+		run.pendingApproval = null;
+	}
+	const label = approved ? `已批准：${approval.title}` : `已拒绝：${approval.title}`;
+	run.currentActivity = label;
+	recordTimeline(run, 'status', label);
+	store.bumpRevision('conversations', 'tasks');
+	try { answerFn(chosen); } catch {}
+	return { ...approval, status: approved ? 'approved' : 'denied', optionId: chosen };
+}
+
+function clearPendingApprovalsForRun(run) {
+	for (const [id, entry] of pendingApprovals.entries()) {
+		if (entry.run === run) {
+			clearTimeout(entry.timer);
+			pendingApprovals.delete(id);
+			try { entry.answerFn(null); } catch {}
+		}
+	}
+	if (run?.pendingApproval) run.pendingApproval = null;
+} // delegationId -> ChildProcess
 const activeSteerHandlers = new Map(); // delegationId -> async (prompt, images) => boolean
 const completionWaiters = new Map(); // delegationId -> Set<resolve>
 
@@ -946,6 +1033,8 @@ async function runAntigravityAcp(run, prompt, images, resumeSessionId, env, gitB
 			if (choice) {
 				appendStep(run, { kind: 'status', title: `已按自动模式放行 Antigravity 操作：${req?.title || '工具请求'}` });
 				client.answer(id, choice);
+			} else if (Array.isArray(req?.options) && req.options.length > 0 && !run.isolatedReview) {
+				registerPendingApproval(run, req, (selected) => client.answer(id, selected));
 			} else {
 				appendStep(run, { kind: 'status', title: `已拦截高风险或需确认操作（${req?.title || '工具请求'}），请在扩展模型会话中继续` });
 				client.answer(id, null);
@@ -965,6 +1054,7 @@ async function runAntigravityAcp(run, prompt, images, resumeSessionId, env, gitB
 	} catch (error) {
 		errorMessage = error.message;
 	} finally {
+		clearPendingApprovalsForRun(run);
 		client.close();
 	}
 	if (appDataDir === 'antigravity' && sessionId) {
@@ -1387,6 +1477,22 @@ export function promoteAntigravitySessionForDesktop(sessionId, workspace, { gemi
 		}
 	}
 	return updated;
+}
+
+export function backfillAntigravityDesktopProjects(state, { geminiDir = null } = {}) {
+	if (!state) return 0;
+	let moved = 0;
+	const seen = new Set();
+	for (const entry of state.conversations ?? []) {
+		if (!entry || entry.trashAt) continue;
+		const room = state.chatRooms?.[entry.id];
+		const sessionId = entry.antigravityDesktopSessionId || room?.sessions?.antigravity;
+		const workspace = room?.workspace || entry.imported?.workspace;
+		if (!sessionId || !workspace || seen.has(sessionId)) continue;
+		seen.add(sessionId);
+		if (promoteAntigravitySessionForDesktop(sessionId, workspace, { geminiDir })) moved += 1;
+	}
+	return moved;
 }
 
 function promoteCodexThreadForDesktop(threadId, title) {

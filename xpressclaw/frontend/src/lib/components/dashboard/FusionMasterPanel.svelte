@@ -421,22 +421,10 @@
 			</div>
 		</div>
 
-		<!-- Workspace & Primary Model & Codex Plugins Row -->
+		<!-- Workspace & Auto Effort & Codex Plugins Row -->
 		<div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border/60 pt-3 text-[11px] text-muted-foreground">
 			<div class="flex flex-wrap items-center gap-1.5">
-				<label for="fusion-primary-model" class="font-medium text-foreground/80">协同主模型：</label>
-				<select
-					id="fusion-primary-model"
-					value={selectedPrimaryModel}
-					disabled={savingPrimaryModel}
-					onchange={(e) => void changePrimaryModel(e.currentTarget.value)}
-					class="h-7 rounded-md border border-primary/30 bg-card px-2 font-mono text-[11px] font-semibold text-foreground outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
-				>
-					{#each primaryModelOptions as m (m.slug)}
-						<option value={m.slug}>{m.displayName} ({m.slug})</option>
-					{/each}
-				</select>
-				<label class="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-card px-2 py-1 text-[11px] text-foreground/90 hover:bg-accent" title="开启后主控可根据任务难度自动为子节点分配 low ~ persistent 推理档位；关闭后严格使用面板中手动指定的档位">
+				<label class="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-card px-2 py-1 text-[11px] text-foreground/90 hover:bg-accent" title="开启后主控可根据任务难度自动为子节点分配 low ~ persistent 推理档位；关闭后严格使用下方全局默认模型中手动指定的档位">
 					<input
 						type="checkbox"
 						checked={allowAutoEffort}

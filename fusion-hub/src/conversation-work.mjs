@@ -142,6 +142,96 @@ export function continuationOwner(state, threadId) {
 		state.chatRooms[room.id]?.sessions?.['codex-worker'] === threadId) return room.id;
 }
 
+export function matchesAntigravitySession(entry, sessionId, rooms) {
+	return Boolean(sessionId) && (entry.antigravityDesktopSessionId === sessionId
+		|| rooms[entry.id]?.sessions?.antigravity === sessionId
+		|| (entry.imported?.source === 'antigravity-desktop' && entry.imported.nativeThreadId === sessionId));
+}
+
+export function cleanAntigravityUserText(raw) {
+	let text = String(raw || '').trim();
+	const tagMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(text);
+	if (tagMatch) text = tagMatch[1].trim();
+	text = text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '').trim();
+	text = text.replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '').trim();
+	const marker = '\n\n用户本轮消息：\n';
+	const idx = text.lastIndexOf(marker);
+	if (idx >= 0) text = text.slice(idx + marker.length).trim();
+	text = text.replace(/^\[用户中途引导：[^\]]*\]\s*\n?/, '').trim();
+	for (const suffix of ['\n\n如需分工，用 shell', '\n\n本轮额度建议：']) {
+		const sIdx = text.indexOf(suffix);
+		if (sIdx >= 0) text = text.slice(0, sIdx).trim();
+	}
+	return text;
+}
+
+// Keep a resumed or Fusion-created Antigravity Desktop session synced back into its owning room.
+export function antigravityContinuationOwner(state, sessionId) {
+	if (!sessionId) return;
+	const owners = state.conversations.filter((c) => !c.trashAt && (
+		c.antigravityDesktopSessionId === sessionId
+		|| state.chatRooms[c.id]?.sessions?.antigravity === sessionId
+	));
+	if (owners.length !== 1) return;
+	const [room] = owners;
+	if (room.imported?.source === 'antigravity-desktop' && room.imported.nativeThreadId === sessionId) return;
+	return room.id;
+}
+
+export function antigravityDesktopMessages(sessionId, rows, existing, fallbackUpdatedAt = null) {
+	const stream = conversationId('antigravity-desktop', sessionId);
+	const normalize = (value) => cleanAntigravityUserText(value).replace(/\s+/g, ' ').trim();
+	const existingUsers = existing
+		.filter((m) => m.sender_type === 'user' && !['status', 'delegation'].includes(m.message_type))
+		.map((m) => ({ id: m.id, norm: normalize(m.content), at: Date.parse(m.created_at || '') || 0 }));
+	const lastExistingMs = existing.reduce((max, m) => Math.max(max, Date.parse(m.created_at || '') || 0), 0);
+	const matched = new Set();
+	const result = [];
+	let show = false;
+	let fallbackCursor = Math.max(lastExistingMs + 1000, (Date.parse(fallbackUpdatedAt || '') || Date.now()) - rows.length * 1000);
+	for (const [i, row] of rows.entries()) {
+		const user = row.role === 'user';
+		if (user) {
+			const cleaned = cleanAntigravityUserText(row.text);
+			const norm = cleaned.replace(/\s+/g, ' ').trim();
+			const rowMs = Date.parse(row.at || '') || 0;
+			if (!cleaned && !row.attachments) {
+				show = false;
+				continue;
+			}
+			const dup = existingUsers.find((m) => !matched.has(m.id) && m.norm && m.norm === norm
+				&& (!rowMs || !m.at || Math.abs(m.at - rowMs) < 10 * 60_000 || rowMs <= lastExistingMs + 60_000));
+			if (dup) {
+				matched.add(dup.id);
+				show = false;
+				continue;
+			}
+			show = true;
+			const createdAt = row.at || new Date(fallbackCursor += 1000).toISOString();
+			result.push({
+				id: i + 1, conversation_id: stream, sender_type: 'user',
+				sender_name: '你', sender_id: 'user',
+				content: cleaned, created_at: createdAt,
+				message_type: 'message', linked_task_id: null,
+				metadata: { imported: true, ...(row.attachments ? { attachments: row.attachments } : {}) },
+			});
+			continue;
+		}
+		if (!show || row.role !== 'assistant') continue;
+		const body = stripMemoryCitation(row.text || '').trim();
+		if (!body) continue;
+		const createdAt = row.at || new Date(fallbackCursor += 1000).toISOString();
+		result.push({
+			id: i + 1, conversation_id: stream, sender_type: 'agent',
+			sender_name: 'Antigravity 桌面版', sender_id: 'antigravity',
+			content: body, created_at: createdAt,
+			message_type: 'response', linked_task_id: null,
+			metadata: { imported: true, ...(row.model ? { model: row.model } : {}) },
+		});
+	}
+	return result;
+}
+
 export function desktopMessages(threadId, rows, existing) {
 	const stream = conversationId('codex', threadId);
 	const result = [];

@@ -432,6 +432,7 @@ function publicRun(attempt) {
 		summary: d?.summary || d?.currentActivity || '',
 		latestThought: d?.latestThought || '',
 		timeline: (d?.timeline ?? []).slice(-12),
+		pendingApproval: d?.pendingApproval ?? null,
 		startedAt: d?.startedAt || attempt.startedAt || null,
 		...(d && inProgress(d) && d.output ? { output: d.output.slice(-12_000) } : {}),
 		usage: d?.usage ?? attempt.recordedRun?.usage ?? null,

@@ -181,7 +181,6 @@
 			{ id: 'nav:workflows', group: gNav, label: t('工作流', 'Workflows'), keywords: 'workflows review 工作流', icon: Waypoints, run: () => void goto('/workflows') },
 			{ id: 'nav:dashboard', group: gNav, label: t('控制面板', 'Dashboard'), keywords: 'dashboard hub 控制面板', icon: Activity, run: () => void goto('/dashboard') },
 			{ id: 'nav:models', group: gNav, label: t('扩展模型', 'Extended Models (ACP)'), keywords: 'models acp 扩展模型', icon: Cpu, run: () => void goto('/models') },
-			{ id: 'nav:workbench', group: gNav, label: t('Codex 工作台', 'Codex Workbench'), keywords: 'codex workbench 工作台', icon: Terminal, run: () => void goto('/workbench') },
 			{ id: 'nav:tasks', group: gNav, label: t('任务记录', 'Task Logs'), keywords: 'tasks delegations 任务', icon: ListTodo, run: () => void goto('/tasks') },
 			{ id: 'nav:history', group: gNav, label: t('对话历史', 'Conversation History'), keywords: 'history archive 历史', icon: Archive, run: () => void goto('/history') },
 			{ id: 'nav:settings', group: gNav, label: t('设置', 'Settings'), keywords: 'settings profile theme 设置', icon: Settings2, run: () => void goto('/settings') },

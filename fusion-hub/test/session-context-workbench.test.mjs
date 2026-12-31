@@ -10,8 +10,9 @@ process.env.FUSION_DATA_DIR = tempDir;
 const { store } = await import('../src/state.mjs');
 const { buildTurnPrompt, cancelQueuedTurn, chatSnapshot, conversationMetrics, exportChatMarkdown, forkChat, listChats, sendChatMessage, updateChat } = await import('../src/chats.mjs');
 const { formatReviewMessage } = await import('../src/reviews.mjs');
+const { antigravityContinuationOwner, antigravityDesktopMessages, cleanAntigravityUserText } = await import('../src/conversation-work.mjs');
 const { isBackgroundPrompt } = await import('../src/history-identity.mjs');
-const { buildLeadToolPrompt, rememberScopedWorkerSession, replaceProtobufStringAtPath, resolveScopedWorkerSession, selectAutoPermissionOption } = await import('../src/workers.mjs');
+const { buildLeadToolPrompt, registerPendingApproval, rememberScopedWorkerSession, replaceProtobufStringAtPath, resolvePendingApproval, resolveScopedWorkerSession, selectAutoPermissionOption } = await import('../src/workers.mjs');
 const { syncWorkbenchTurnPolicy, workbenchTurnPolicy } = await import('../src/codex-native.mjs');
 const { codexQuota, geminiQuota, quotaRouting, sanitizeRoutingPreferences } = await import('../src/usage.mjs');
 
@@ -485,4 +486,99 @@ test('replaceProtobufStringAtPath safely re-encodes flat [18] and nested [17, 18
 	assert.ok(patchedOuter);
 	const restoredOuter = replaceProtobufStringAtPath(patchedOuter, [17, 18], targetUuid, 'default-cli-project');
 	assert.deepEqual(restoredOuter, outer);
+});
+
+test('antigravityContinuationOwner and antigravityDesktopMessages sync new Antigravity Desktop turns without duplicates', () => {
+	const cleaned = cleanAntigravityUserText('<USER_REQUEST>\n[用户中途引导：上一轮已中止]\n帮我看看同步\n\n本轮额度建议：GPT 仍可用\n\n如需分工，用 shell 调工具\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-30\n</ADDITIONAL_METADATA>');
+	assert.equal(cleaned, '帮我看看同步');
+
+	const state = {
+		conversations: [
+			{
+				id: 'history-orig-agy',
+				imported: { source: 'antigravity-desktop', nativeThreadId: '45746ea9-4598-43c4-b53c-3b0a293b1ee5' },
+				antigravityDesktopSessionId: 'a1bcc116-8547-4042-b45f-606257ff1afd',
+			},
+			{
+				id: 'chat-native-agy',
+			},
+		],
+		chatRooms: {
+			'history-orig-agy': { sessions: { antigravity: 'a1bcc116-8547-4042-b45f-606257ff1afd' } },
+			'chat-native-agy': { sessions: { antigravity: '3434b9dc-e3a9-48d4-b045-44df77b08be7' } },
+		},
+	};
+	assert.equal(antigravityContinuationOwner(state, 'a1bcc116-8547-4042-b45f-606257ff1afd'), 'history-orig-agy');
+	assert.equal(antigravityContinuationOwner(state, '3434b9dc-e3a9-48d4-b045-44df77b08be7'), 'chat-native-agy');
+	assert.equal(antigravityContinuationOwner(state, '45746ea9-4598-43c4-b53c-3b0a293b1ee5'), undefined);
+
+	const existing = [
+		{ id: 1, sender_type: 'user', message_type: 'message', content: '现在读取对话速度也有点慢', created_at: '2026-12-25T12:45:18.620Z' },
+		{ id: 2, sender_type: 'agent', message_type: 'response', content: '已优化为毫秒级秒开。', created_at: '2026-12-25T12:48:27.473Z' },
+	];
+	const desktopRows = [
+		{ role: 'user', text: '<USER_REQUEST>\n[用户中途引导：已中止]\n现在读取对话速度也有点慢\n\n如需分工，用 shell\n</USER_REQUEST>', at: '2026-12-25T12:45:19.000Z' },
+		{ role: 'assistant', text: '已优化为毫秒级秒开。', at: '2026-12-25T12:48:27.000Z', model: 'gemini-4-neon-high' },
+		{ role: 'user', text: '<USER_REQUEST>\n软件是不是没有English\n</USER_REQUEST>', at: '2026-12-25T14:00:00.000Z' },
+		{ role: 'assistant', text: '已经补齐中英双语界面并上线 Mars 0.9.3。', at: '2026-12-25T14:15:00.000Z', model: 'gemini-4-neon-high' },
+	];
+	const projected = antigravityDesktopMessages('a1bcc116-8547-4042-b45f-606257ff1afd', desktopRows, existing);
+	assert.equal(projected.length, 2);
+	assert.equal(projected[0].sender_type, 'user');
+	assert.equal(projected[0].content, '软件是不是没有English');
+	assert.equal(projected[1].sender_type, 'agent');
+	assert.equal(projected[1].content, '已经补齐中英双语界面并上线 Mars 0.9.3。');
+	assert.equal(projected[1].metadata.model, 'gemini-4-neon-high');
+});
+
+test('isBackgroundConversation hides duplicate antigravity-desktop imports already owned by a Fusion chat', async () => {
+	const { isBackgroundConversation } = await import('../src/history-import.mjs');
+	const ownedSession = '99999999-1111-2222-3333-444444444444';
+	store.state.conversations.push({
+		id: 'chat-fruit-demo',
+		title: '给我生成一个水果垃圾箱',
+		antigravityDesktopSessionId: ownedSession,
+	});
+	store.state.chatRooms['chat-fruit-demo'] = {
+		id: 'chat-fruit-demo',
+		lead: 'antigravity',
+		workspace: store.state.workspace,
+		sessions: { antigravity: ownedSession },
+		turns: [],
+	};
+	const duplicateImport = {
+		id: 'history-dup-fruit-demo',
+		title: 'Design 3D fruit trash can',
+		imported: { source: 'antigravity-desktop', nativeThreadId: ownedSession },
+	};
+	assert.equal(isBackgroundConversation(duplicateImport), true);
+});
+
+test('registerPendingApproval and resolvePendingApproval gate high-risk ACP tool calls cleanly', () => {
+	const run = { id: 'dlg_apr_test', workerId: 'antigravity', model: 'gemini-4-neon-high', timeline: [] };
+	let answered = undefined;
+	const approval = registerPendingApproval(
+		run,
+		{
+			title: 'Run shell command',
+			kind: 'execute',
+			rawInput: { command: 'rm -rf /tmp/fusion-build' },
+			options: [
+				{ optionId: 'opt_allow', name: 'Allow once', kind: 'allow_once' },
+				{ optionId: 'opt_deny', name: 'Deny', kind: 'reject_once' },
+			],
+		},
+		(choice) => { answered = choice; },
+		{ timeoutMs: 60_000 },
+	);
+	assert.equal(run.pendingApproval.id, approval.id);
+	assert.equal(approval.command, 'rm -rf /tmp/fusion-build');
+	assert.equal(approval.options.length, 2);
+
+	const resolved = resolvePendingApproval(approval.id, { optionId: 'opt_allow' });
+	assert.equal(resolved.status, 'approved');
+	assert.equal(answered, 'opt_allow');
+	assert.equal(run.pendingApproval, null);
+	// Second resolve returns null cleanly
+	assert.equal(resolvePendingApproval(approval.id, { decision: 'deny' }), null);
 });

@@ -52,12 +52,30 @@
 		if (choice) drafts[node.worker] = { model, effort: choice.defaultEffort };
 	}
 
-	async function save(node: Node) {
+	async function save(node: Node, asGlobal = false) {
 		saving = node.worker;
 		error = '';
 		notice = '';
 		try {
 			const draft = { worker: node.worker, ...drafts[node.worker] };
+			if (asGlobal) {
+				const globalRes = await fetch('/api/fusion/model-settings', {
+					method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(draft),
+				});
+				const globalResult = await globalRes.json();
+				if (!globalRes.ok) throw new Error(globalResult.error || '无法更新全局默认模型。');
+				if (conversationId && conversationId !== 'new') {
+					await fetch(path, {
+						method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify({ workerModel: draft }),
+					});
+				}
+				node.selected = { ...drafts[node.worker] };
+				onSelection?.(node.worker, node.selected);
+				notice = node.name + ' 已同步为全局默认（新对话与控制面板共用）。';
+				return;
+			}
 			if (conversationId === 'new') {
 				node.selected = { ...drafts[node.worker] };
 				onSelection?.(node.worker, node.selected);
@@ -72,7 +90,9 @@
 			if (!response.ok) throw new Error(result.error || '无法保存模型。');
 			node.selected = { ...drafts[node.worker] };
 			onSelection?.(node.worker, node.selected);
-			notice = node.name + ' 的设置已保存，下次执行生效。';
+			notice = conversationId
+				? node.name + ' 已保存为本对话设置，下次执行生效。'
+				: node.name + ' 全局默认已保存（新对话与 Codex 代理同步生效）。';
 		} catch (caught) {
 			error = (caught as Error).message;
 		} finally { saving = null; }
@@ -114,7 +134,12 @@
 					{/if}
 					<button type="button" disabled={!!saving || !choice || (selected.model === node.selected.model && selected.effort === node.selected.effort)}
 						onclick={() => void save(node)} aria-label={'保存 ' + node.name + ' 模型'}
-						class="rounded border border-border px-2 py-1 text-primary hover:bg-accent disabled:opacity-45">保存</button>
+						class="rounded border border-border px-2 py-1 text-primary hover:bg-accent disabled:opacity-45">{conversationId ? '仅本对话' : '保存'}</button>
+					{#if conversationId}
+						<button type="button" disabled={!!saving || !choice}
+							onclick={() => void save(node, true)} aria-label={'将 ' + node.name + ' 设为全局默认'}
+							class="rounded border border-border/80 px-2 py-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-45">设为全局默认</button>
+					{/if}
 				</div>
 				{#if tips[node.worker]}<p class="mt-1 text-muted-foreground">{tips[node.worker]}</p>{/if}
 				{#if node.catalogStale}<p class="mt-1 text-muted-foreground">目录暂时离线，显示本地选项。</p>{/if}
@@ -131,7 +156,7 @@
 	<details class="rounded-md border border-border p-2.5" ontoggle={(event) => {
 	if (event.currentTarget.open && !nodes.length && !loading) void load();
 }}>
-	<summary class="cursor-pointer text-xs font-semibold">{conversationId ? '本对话模型设置' : '执行节点默认模型'}</summary>
+	<summary class="cursor-pointer text-xs font-semibold">{conversationId ? '本对话模型设置（默认继承全局）' : '全局默认模型（新对话与 Codex 代理共用）'}</summary>
 		{@render editor()}
 	</details>
 {/if}

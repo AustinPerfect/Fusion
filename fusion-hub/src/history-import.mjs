@@ -1,4 +1,7 @@
-import { nativeRoom, continuationOwner, desktopMessages } from './conversation-work.mjs';
+import {
+	nativeRoom, continuationOwner, desktopMessages,
+	antigravityContinuationOwner, antigravityDesktopMessages,
+} from './conversation-work.mjs';
 import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { conversationId, isBackgroundPrompt } from './history-identity.mjs';
@@ -22,14 +25,31 @@ const providerJobs = new Map();
 const mirrorFailures = new Map();
 const checkedContinuations = new Map();
 
+function activeContinuationEntries(id) {
+	const results = [];
+	const room = store.state.chatRooms[id];
+	const conversation = store.state.conversations.find((c) => c.id === id);
+	const codexSession = room?.sessions?.['codex-worker'];
+	if (codexSession) {
+		const entry = checkedContinuations.get('codex:' + codexSession);
+		if (entry && entry.owner === id && continuationOwner(store.state, codexSession) === id) results.push(entry);
+	}
+	const agySession = conversation?.antigravityDesktopSessionId || room?.sessions?.antigravity;
+	if (agySession) {
+		const entry = checkedContinuations.get('antigravity-desktop:' + agySession);
+		if (entry && entry.owner === id && antigravityContinuationOwner(store.state, agySession) === id) results.push(entry);
+	}
+	return results;
+}
+
 function continuation(id) {
-	const session = store.state.chatRooms[id]?.sessions?.['codex-worker'];
-	const entry = session && checkedContinuations.get(session);
-	if (entry && entry.owner === id && continuationOwner(store.state, session) === id) return entry;
+	const entries = activeContinuationEntries(id);
+	if (!entries.length) return undefined;
+	return entries.sort((a, b) => (a.updatedAt || '').localeCompare(b.updatedAt || '')).at(-1);
 }
 
 export function continuationMessages(id) {
-	return continuation(id)?.messages ?? [];
+	return activeContinuationEntries(id).flatMap((entry) => entry.messages ?? []);
 }
 
 // Show the active thread while retaining the original transcript and identity.
@@ -37,8 +57,11 @@ export function visibleHistory(entry) {
 	const next = continuation(entry.id);
 	if (!next) return entry;
 	const updated_at = [entry.updated_at, next.updatedAt].filter(Boolean).sort().at(-1);
-	return { ...entry, title: next.title || entry.title, updated_at, last_message_at: updated_at,
-		imported: { ...entry.imported, archived: next.archived, syncedAt: next.syncedAt,
+	if (!entry.imported) {
+		return { ...entry, updated_at, last_message_at: updated_at };
+	}
+	return { ...entry, title: entry.title || next.title, updated_at, last_message_at: updated_at,
+		imported: { ...entry.imported, archived: next.archived ?? entry.imported.archived, syncedAt: next.syncedAt,
 			workspace: next.cwd || entry.imported.workspace, continuationId: next.threadId } };
 }
 const refreshing = new Map();
@@ -62,6 +85,10 @@ function backgroundIds() {
 
 export function isBackgroundConversation(entry, ids = store.state.backgroundSessions) {
 	if (!entry.imported) return false;
+	if (entry.imported.source === 'antigravity-desktop' && entry.imported.nativeThreadId
+		&& antigravityContinuationOwner(store.state, entry.imported.nativeThreadId)) {
+		return true;
+	}
 	const first = store.state.conversationMessages[entry.id]?.find((message) => message.metadata?.imported && message.sender_type === 'user');
 	return (ids instanceof Set ? ids.has(entry.id) : Boolean(ids[entry.id]))
 		|| isBackgroundPrompt(entry.title) || isBackgroundPrompt(first?.content);
@@ -154,6 +181,9 @@ function mergeMessages(id, source, label, lead, delivered, preserveImported = fa
 }
 
 function writeConversation(record) {
+	if (record.source === 'antigravity-desktop' && antigravityContinuationOwner(store.state, record.id)) {
+		return 'existing';
+	}
 	const defaultId = conversationId(record.source, record.id);
 	const matchedLocal = record.source === 'codex'
 		? nativeRoom(store.state, record.id)
@@ -248,12 +278,22 @@ function runImport(source, { live = false, target = null, fullScan = false, forc
 		}
 	}
 	const continuations = {};
+	const antigravityContinuations = {};
 	if (['codex','all'].includes(source)) {
 		for (const entry of store.state.conversations) {
 			if (target && target !== entry.id) continue;
 			const session = store.state.chatRooms[entry.id]?.sessions?.['codex-worker'];
 			if (session && !entry.trashAt && entry.imported?.nativeThreadId && entry.imported.nativeThreadId !== session) {
-				if (continuationOwner(store.state, session) === entry.id) continuations[session] = force ? null : (checkedContinuations.get(session)?.signature ?? null);
+				if (continuationOwner(store.state, session) === entry.id) continuations[session] = force ? null : (checkedContinuations.get('codex:' + session)?.signature ?? null);
+			}
+		}
+	}
+	if (['antigravity', 'antigravity-desktop', 'all'].includes(source)) {
+		for (const entry of store.state.conversations) {
+			if (target && target !== entry.id) continue;
+			const session = entry.antigravityDesktopSessionId || store.state.chatRooms[entry.id]?.sessions?.antigravity;
+			if (session && !entry.trashAt && antigravityContinuationOwner(store.state, session) === entry.id) {
+				antigravityContinuations[session] = force ? null : (checkedContinuations.get('antigravity-desktop:' + session)?.signature ?? null);
 			}
 		}
 	}
@@ -263,15 +303,24 @@ function runImport(source, { live = false, target = null, fullScan = false, forc
 	child.on('message', (message) => {
 		if (message.type === 'discovered') stats.discovered += message.count;
 		else if (message.type === 'continuation') {
-			const owner = continuationOwner(store.state, message.id);
+			const isAgy = message.source === 'antigravity-desktop';
+			const owner = isAgy
+				? antigravityContinuationOwner(store.state, message.id)
+				: continuationOwner(store.state, message.id);
 			if (owner) {
 				try {
-					const messages = desktopMessages(message.id, message.items, store.state.conversationMessages[owner] ?? []);
-					const receipts = message.items.flatMap(item => item.trace?.originWorkIds ?? []);
-					if (receipts.length) recordWorkOrigins(owner, [{ metadata: { codexTrace: { originWorkIds: receipts } } }]);
-					const old = checkedContinuations.get(message.id);
+					const existing = store.state.conversationMessages[owner] ?? [];
+					const messages = isAgy
+						? antigravityDesktopMessages(message.id, message.items, existing, message.updatedAt)
+						: desktopMessages(message.id, message.items, existing);
+					if (!isAgy) {
+						const receipts = message.items.flatMap(item => item.trace?.originWorkIds ?? []);
+						if (receipts.length) recordWorkOrigins(owner, [{ metadata: { codexTrace: { originWorkIds: receipts } } }]);
+					}
+					const key = (isAgy ? 'antigravity-desktop:' : 'codex:') + message.id;
+					const old = checkedContinuations.get(key);
 					if (old && old.version > message.version) return;
-					checkedContinuations.set(message.id, { owner, messages, signature: message.signature,
+					checkedContinuations.set(key, { owner, source: isAgy ? 'antigravity-desktop' : 'codex', messages, signature: message.signature,
 						threadId: message.id, title: message.title, archived: message.archived, cwd: message.cwd,
 						version: message.version, syncedAt: nowIso(), updatedAt: message.updatedAt });
 					store.bumpRevision('conversations', 'projects');
@@ -311,7 +360,7 @@ function runImport(source, { live = false, target = null, fullScan = false, forc
 	const timeout = setTimeout(() => { child.kill(); finish('failed'); }, target ? 45_000 : live ? 180_000 : 1_200_000);
 	child.once('error', () => finish('failed'));
 	child.once('close', (code) => finish(code === 0 && !stats.sourceErrors.length ? 'completed' : 'failed'));
-	child.send({ known, continuations, background: [...backgroundIds()], live, target: requestedSourceId, fullScan, force }, (error) => {
+	child.send({ known, continuations, antigravityContinuations, background: [...backgroundIds()], live, target: requestedSourceId, fullScan, force }, (error) => {
 		if (error) { child.kill(); finish('failed'); }
 	});
 	return { stats, done };
@@ -339,8 +388,16 @@ export function startCodexMirror() {
 export function startProviderMirrors() {
 	if (process.env.FUSION_PROVIDER_SYNC === 'off') return;
 	let nextDoubaoFullScan = 0;
+	const pollAgyDesktop = async () => {
+		if (!worker) {
+			const run = runImport('antigravity-desktop', { live: true });
+			providerJobs.set('antigravity-desktop', run.stats);
+			await run.done;
+		}
+		setTimeout(pollAgyDesktop, 18_000).unref();
+	};
 	const poll = async () => {
-		if (!worker) await Promise.all(['antigravity', 'doubao', 'claude-code'].map(async (source) => {
+		if (!worker) await Promise.all(['antigravity-cli', 'doubao', 'claude-code'].map(async (source) => {
 			const fullScan = source === 'doubao' && Date.now() >= nextDoubaoFullScan;
 			const run = runImport(source, { live: true, fullScan });
 			providerJobs.set(source, run.stats);
@@ -349,14 +406,20 @@ export function startProviderMirrors() {
 		}));
 		setTimeout(poll, 90_000).unref();
 	};
-	setTimeout(poll, 2_500).unref();
+	setTimeout(pollAgyDesktop, 2_000).unref();
+	setTimeout(poll, 4_000).unref();
 }
 
 function importedMembers(id, config) {
 	const canonical = canonicalConversation(id, config);
 	return [...new Set([id, canonical, ...conversationSources(canonical, config)])]
 		.map((member) => store.state.conversations.find((entry) => entry.id === member))
-		.filter((entry) => entry?.imported && !entry.trashAt && Object.hasOwn(sources, entry.imported.source));
+		.filter((entry) => {
+			if (!entry || entry.trashAt) return false;
+			if (entry.imported && Object.hasOwn(sources, entry.imported.source)) return true;
+			const agySession = entry.antigravityDesktopSessionId || store.state.chatRooms[entry.id]?.sessions?.antigravity;
+			return Boolean(agySession && antigravityContinuationOwner(store.state, agySession) === entry.id);
+		});
 }
 
 function refreshImported(entry, force) {
@@ -365,13 +428,21 @@ function refreshImported(entry, force) {
 	const previous = refreshStatus.get(id);
 	if (!force && previous?.checkedAt && Date.now() - Date.parse(previous.checkedAt) < 12_000) return null;
 
+	const agySession = entry.antigravityDesktopSessionId || store.state.chatRooms[id]?.sessions?.antigravity;
+	const hasAgyCont = Boolean(agySession && antigravityContinuationOwner(store.state, agySession) === id);
+	const targetSource = entry.imported?.source || (hasAgyCont ? 'antigravity-desktop' : null);
+	if (!targetSource) return null;
+
 	refreshStatus.set(id, { status: 'checking', checkedAt: previous?.checkedAt ?? null });
-	const run = runImport(entry.imported.source, { live: true, target: id, force });
-	const completion = run.done.then((stats) => {
+	const runs = [runImport(targetSource, { live: true, target: id, force })];
+	if (hasAgyCont && targetSource !== 'antigravity-desktop' && targetSource !== 'antigravity') {
+		runs.push(runImport('antigravity-desktop', { live: true, target: id, force }));
+	}
+	const completion = Promise.all(runs.map((r) => r.done)).then(([stats]) => {
 		const session = store.state.chatRooms[id]?.sessions?.['codex-worker'];
-		const needsContinuation = session && continuationOwner(store.state, session) === id;
-		const current = stats.status === 'completed' && stats.discovered > 0 && !stats.unavailable && !stats.empty
-			&& (!needsContinuation || Boolean(continuation(id)));
+		const needsCodexCont = session && continuationOwner(store.state, session) === id;
+		const current = stats.status === 'completed' && (stats.discovered > 0 || hasAgyCont) && !stats.unavailable && !stats.empty
+			&& (!needsCodexCont || Boolean(checkedContinuations.get('codex:' + session)));
 		refreshStatus.delete(id);
 		refreshStatus.set(id, { status: current ? 'current' : 'unavailable', checkedAt: nowIso() });
 		if (refreshStatus.size > 512) {

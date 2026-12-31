@@ -111,6 +111,8 @@ const markdown = new Marked({
 	},
 });
 
+const ALLOWED_LINK_URI = /^(?:(?:https?|mailto|tel|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
+
 function renderMarkdown(content: string, allowDetails = false, downloadAgentId?: string | null): string {
 	// Protect individual HTML tags before block tokenization. Escaping a completed
 	// HTML block token would also capture adjacent Markdown through the next blank
@@ -123,10 +125,10 @@ function renderMarkdown(content: string, allowDetails = false, downloadAgentId?:
 			}
 		},
 	}) as string;
-	const sanitized = DOMPurify.sanitize(html, allowDetails ? {
-		ADD_TAGS: ['details', 'summary'],
-		ADD_ATTR: ['open'],
-	} : undefined);
+	const sanitized = DOMPurify.sanitize(html, {
+		ALLOWED_URI_REGEXP: ALLOWED_LINK_URI,
+		...(allowDetails ? { ADD_TAGS: ['details', 'summary'], ADD_ATTR: ['open'] } : {}),
+	});
 	let result = sanitized.trimEnd();
 	for (const rawTag of protectedHtml.rawTags) {
 		result = result.replace(protectedHtml.marker, escapeHtml(rawTag));
@@ -271,6 +273,7 @@ export function renderContent(content: string, options: RenderContentOptions = {
 	// Sanitize again after adding XpressClaw's own trace/tool markup. All dynamic
 	// values inserted above were already escaped; this is defense in depth.
 	result = DOMPurify.sanitize(result, {
+		ALLOWED_URI_REGEXP: ALLOWED_LINK_URI,
 		...(options.omitImages ? { FORBID_TAGS: ['img'] } : {}),
 		ADD_TAGS: ['details', 'summary'],
 		ADD_ATTR: ['open'],

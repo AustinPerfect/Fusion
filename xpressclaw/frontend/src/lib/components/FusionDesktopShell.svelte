@@ -42,7 +42,6 @@
 		{ href: '/history', label: t('对话历史', 'History'), icon: Archive },
 		{ href: '/dashboard', label: t('控制面板', 'Dashboard'), icon: Activity },
 		{ href: '/models', label: t('扩展模型', 'ACP Models'), icon: Cpu },
-		{ href: '/workbench', label: t('Codex 工作台', 'Codex Workbench'), icon: Terminal },
 		{ href: '/tasks', label: t('任务记录', 'Task Logs'), icon: ListTodo },
 		{ href: '/history?view=trash', label: t('已移除', 'Trash'), icon: Archive },
 	]);

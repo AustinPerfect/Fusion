@@ -198,7 +198,7 @@ codex mcp add fusion-hub -- "$(command -v node)" "$PWD/fusion-hub/src/mcp-server
 
 `Earth` → **`Mars`** → `Jupiter` → `Saturn`
 
-Latest release: **[Mars 0.9.3](https://github.com/AustinPerfect/Fusion/releases/tag/mars-0.9.3)** · [View Changelog & All Releases](https://github.com/AustinPerfect/Fusion/releases)
+Latest release: **[Mars 0.9.5](https://github.com/AustinPerfect/Fusion/releases/tag/mars-0.9.5)** · [View Changelog & All Releases](https://github.com/AustinPerfect/Fusion/releases)
 
 Related project: [Antigravity Computer Use](https://github.com/AustinPerfect/antigravity-computer-use) · [Multi-Model Orchestration Protocol](AGENTS.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 

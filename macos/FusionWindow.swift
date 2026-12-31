@@ -197,6 +197,15 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
                 isEnglish = nextEn
                 installMenu()
             }
+        case "openExternal":
+            if let raw = payload["url"] as? String, let url = URL(string: raw),
+               ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                NSWorkspace.shared.open(url)
+            }
+        case "openFile":
+            if let raw = payload["url"] as? String {
+                openLocalFileURL(raw)
+            }
         case "openBrowser":
             if let raw = payload["url"] as? String, let url = URL(string: raw) {
                 showBrowser()
@@ -237,6 +246,45 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
         else { NSWorkspace.shared.open(webView?.url ?? startURL) }
     }
 
+    private func openLocalFileURL(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var pathStr: String
+        if trimmed.hasPrefix("file://") {
+            let withoutScheme = String(trimmed.dropFirst("file://".count))
+            let beforeHash = withoutScheme.split(separator: "#", maxSplits: 1).first.map(String.init) ?? withoutScheme
+            let beforeQuery = beforeHash.split(separator: "?", maxSplits: 1).first.map(String.init) ?? beforeHash
+            pathStr = beforeQuery.removingPercentEncoding ?? beforeQuery
+        } else {
+            pathStr = trimmed
+        }
+        // Strip trailing :line or :line:col suffixes if present
+        if let range = pathStr.range(of: #":\d+(?::\d+)?$"#, options: .regularExpression) {
+            pathStr.removeSubrange(range)
+        }
+        guard pathStr.hasPrefix("/") else { return }
+        let fileURL = URL(fileURLWithPath: pathStr)
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            NSWorkspace.shared.open(fileURL)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            if ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                NSWorkspace.shared.open(url)
+            } else if url.scheme?.lowercased() == "file" {
+                openLocalFileURL(url.absoluteString)
+            }
+        }
+        return nil
+    }
+
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
@@ -255,9 +303,10 @@ final class FusionWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate,
             decisionHandler(.cancel)
             if local {
                 webView.load(navigationAction.request)
-            } else if navigationAction.navigationType == .linkActivated && ["http", "https"].contains(url.scheme ?? "") {
-                showBrowser()
-                browser.open(url)
+            } else if url.scheme?.lowercased() == "file" {
+                openLocalFileURL(url.absoluteString)
+            } else if ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                NSWorkspace.shared.open(url)
             }
         }
     }

@@ -11,6 +11,7 @@
 	import { clearComposerDraft, loadComposerDraft, loadComposerTarget, saveComposerDraft, saveComposerTarget } from '$lib/composerDrafts';
 	import { subscribeLiveUpdates, usePaneActive } from '$lib/liveUpdates';
 	import { renderContent } from '$lib/formatMessage';
+	import { extractMessageChoices, type MessageChoice } from '$lib/messageChoices';
 	import FusionModelSettings from './FusionModelSettings.svelte';
 	import FusionQuota from './FusionQuota.svelte';
 	import { explainLead, supported, type CodexChoice } from '$lib/fusionRouting';
@@ -28,9 +29,16 @@
 	import ImageAttachmentPreviews from './ImageAttachmentPreviews.svelte';
 
 	type TimelineItem = { id: string; kind: string; text: string; at?: string };
+	type PendingApproval = {
+		id: string; delegationId: string; worker: string; model?: string;
+		title: string; kind: string; command?: string;
+		options: { optionId: string; name: string; kind: string }[];
+		status: 'pending' | 'expired' | 'approved' | 'denied';
+		createdAt: string; expiresAt: string;
+	};
 	type Run = {
 		id?: string; worker: string; delegationId: string | null; status: string; title?: string; activity?: string;
-		summary?: string; latestThought?: string; timeline?: TimelineItem[]; startedAt?: string | null;
+		summary?: string; latestThought?: string; timeline?: TimelineItem[]; pendingApproval?: PendingApproval | null; startedAt?: string | null;
 		output?: string;
 		model?: string; effort?: string | null; toolCalls: number; files: string[]; steps: string[];
 		activities?: FusionActivity[]; proxyActivities?: FusionActivity[]; inventory?: string[];
@@ -83,6 +91,35 @@
 	let retryingTurn = $state('');
 	let cancellingQueued = $state('');
 	let steeringQueued = $state('');
+	let resolvingApproval = $state('');
+
+	async function respondApproval(approvalId: string, payload: { optionId?: string; decision?: 'allow' | 'deny' }) {
+		if (resolvingApproval) return;
+		resolvingApproval = approvalId;
+		error = '';
+		try {
+			const res = await fetch('/api/fusion/approvals/' + encodeURIComponent(approvalId), {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(payload),
+			});
+			const data = await res.json().catch(() => ({}));
+			if (!res.ok) throw new Error(data.error || t('审批已过期或无法处理。', 'Approval expired or could not be processed.'));
+			await load();
+		} catch (caught) {
+			error = (caught as Error).message;
+		} finally {
+			resolvingApproval = '';
+		}
+	}
+
+	function approvalOptionLabel(opt: { name: string; kind: string }) {
+		if (opt.kind === 'allow_once') return t('允许一次', 'Allow once');
+		if (opt.kind === 'allow_always') return t('始终允许', 'Always allow');
+		if (opt.kind === 'reject_once') return t('拒绝', 'Deny');
+		if (opt.kind === 'reject_always') return t('始终拒绝', 'Always deny');
+		return opt.name;
+	}
 	let editingNotes = $state(false);
 	let notesDraft = $state('');
 	let savingNotes = $state(false);
@@ -305,6 +342,19 @@
 	});
 	const activeRunIds = $derived(liveRuns.map((run) => run.delegationId).filter((id): id is string => Boolean(id)));
 	const hasActiveStream = $derived(activeRunIds.length > 0);
+	const latestChoices = $derived.by<MessageChoice[]>(() => {
+		if (!chat || chat.trashAt || archivedLog || currentTurn || liveRuns.length || sending) return [];
+		const last = messages.at(-1);
+		if (!last || last.sender_type === 'user' || last.message_type === 'error' || !last.content) return [];
+		return extractMessageChoices(last.content);
+	});
+
+	async function pickChoice(choice: MessageChoice) {
+		if (sending || !chat || chat.trashAt || archivedLog) return;
+		draft = `[${choice.index}] ${choice.label}`;
+		await tick();
+		await send('turns', currentTurn ? 'steer' : 'queue');
+	}
 
 	$effect(() => {
 		const activeSet = new Set(activeRunIds);
@@ -924,10 +974,6 @@
 						<summary class="fusion-toolbar-button" aria-label={t('更多对话操作', 'More actions')} title={t('更多对话操作', 'More actions')}><MoreHorizontal size={18}/></summary>
 						<div>
 							{#if !chat.trashAt}
-								{#if !nativeOpen && (chat.nativeThreadId || chat.imported?.source === 'codex')}
-									<button type="button" class="fusion-toolbar-button" disabled={openingNative || !!currentTurn}
-										onclick={() => { closeMenu(); void toggleNative(); }}><Cpu size={15}/>{t('继续原生 Codex', 'Continue in native Codex')}</button>
-								{/if}
 								<button type="button" class="fusion-toolbar-button" onclick={() => { closeMenu(); titleDraft = roomTitle; editingTitle = true; }}>
 									<Pencil size={15} />{t('重命名对话', 'Rename thread')}
 								</button>
@@ -1064,6 +1110,35 @@
 								</article>
 								{/if}
 							{/each}
+							{#if latestChoices.length}
+								<section class="fusion-choice-deck" aria-label={t('快速选项', 'Quick choices')}>
+									<div class="fusion-choice-head">
+										<span>{t('点选直接回复', 'Select an option')}</span>
+										<button type="button" class="fusion-choice-other" onclick={() => composerInput?.focus()}>
+											{t('自定义回复…', 'Custom reply…')}
+										</button>
+									</div>
+									<div class="fusion-choice-list">
+										{#each latestChoices as choice (choice.index)}
+											<button type="button" class="fusion-choice-card" class:recommended={choice.recommended}
+												disabled={sending || selectingLead} onclick={() => void pickChoice(choice)}>
+												<span class="fusion-choice-num">{choice.index}</span>
+												<span class="fusion-choice-body">
+													<span class="fusion-choice-title">
+														<span>{choice.label}</span>
+														{#if choice.recommended}
+															<em class="fusion-choice-rec">{t('推荐', 'Recommended')}</em>
+														{/if}
+													</span>
+													{#if choice.detail}
+														<small>{choice.detail}</small>
+													{/if}
+												</span>
+											</button>
+										{/each}
+									</div>
+								</section>
+							{/if}
 							{#each chat.liveCodex ?? [] as session (session.id)}
 								<div class="fusion-live-work">
 									<p class="fusion-turn-state" role="status"><i></i>{readableModel(session.model)} · {session.activities.length ? '正在处理工具' : '正在生成回复'}</p>
@@ -1102,6 +1177,46 @@
 												</ul>
 											{:else}
 												<p class="fusion-live-headline">{headline}</p>
+											{/if}
+											{#if run.pendingApproval}
+												{@const appr = run.pendingApproval}
+												{@const expired = appr.status === 'expired' || Date.now() > Date.parse(appr.expiresAt)}
+												<div class="fusion-approval-card" class:expired={expired} role="region" aria-label={t('操作审批', 'Action approval')}>
+													<div class="fusion-approval-head">
+														<span class="fusion-approval-badge">
+															<i aria-hidden="true"></i>
+															{expired ? t('审批已过期', 'Approval Expired') : t('需要你的确认', 'Approval Required')}
+														</span>
+														<span class="fusion-approval-meta">{modelLabel} · {appr.kind}</span>
+													</div>
+													<p class="fusion-approval-title">{appr.title}</p>
+													{#if appr.command}
+														<pre class="fusion-approval-cmd">{appr.command}</pre>
+													{/if}
+													{#if !expired}
+														<div class="fusion-approval-actions">
+															{#each appr.options as opt (opt.optionId)}
+																{@const isDeny = opt.kind.startsWith('reject')}
+																{@const isPrimary = opt.kind === 'allow_once'}
+																<button type="button"
+																	class="fusion-approval-btn"
+																	class:primary={isPrimary}
+																	class:danger={isDeny}
+																	disabled={resolvingApproval === appr.id}
+																	onclick={() => void respondApproval(appr.id, { optionId: opt.optionId })}>
+																	{approvalOptionLabel(opt)}
+																</button>
+															{/each}
+															{#if !appr.options.some((o) => o.kind.startsWith('reject'))}
+																<button type="button" class="fusion-approval-btn danger"
+																	disabled={resolvingApproval === appr.id}
+																	onclick={() => void respondApproval(appr.id, { decision: 'deny' })}>
+																	{t('拒绝', 'Deny')}
+																</button>
+															{/if}
+														</div>
+													{/if}
+												</div>
 											{/if}
 											{#if run.activities?.length || run.proxyActivities?.length}
 												<div class="fusion-live-details">

@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { nowIso, store, WORKER_DEFINITIONS } from './state.mjs';
 import { detectCodexPlugins, getHarnessUsageSnapshot, getSystemResources, getWorkspaceGitDiff, getWorkspaceGitSummary } from './system.mjs';
 import { duplicateUltraWorker } from './native-reasoning.mjs';
-import { cancelDelegation, dispatchToWorker, waitForDelegation, normalizeWorkerId } from './workers.mjs';
+import { backfillAntigravityDesktopProjects, cancelDelegation, dispatchToWorker, resolvePendingApproval, waitForDelegation, normalizeWorkerId } from './workers.mjs';
 import { generateFusionModelCatalog, listAvailablePrimaryModels, watchCodexModelsCache } from './codex-catalog.mjs';
 import { handleCodexProxyRequest } from './codex-proxy.mjs';
 import { createReview, followUpReview, getReview, listReviews, ReviewError } from './reviews.mjs';
@@ -388,7 +388,7 @@ const server = http.createServer(async (req, res) => {
 		const chatId = decodeURIComponent(pathname).match(/^\/api\/(?:fusion\/chats|conversations)\/([^/]+)(?:\/|$)/)?.[1];
 		if (pathname === '/api/usage' || pathname.startsWith('/api/fusion/codex/') || pathname.startsWith('/api/fusion/plugins/') || pathname.startsWith('/api/fusion/xpressclaw/')
 			|| pathname.startsWith('/api/fusion/attachments/') || ['/api/fusion/dispatch', '/api/fusion/dispatch-parallel', '/api/fusion/plan', '/api/fusion/sync', '/api/fusion/reviews'].includes(pathname)
-			|| pathname === '/api/schedules' || pathname.startsWith('/api/schedules/') || ['/api/fusion/history', '/api/fusion/model-settings', '/api/fusion/routing-preferences', '/api/fusion/chats', '/api/fusion/conversation-links', '/api/fusion/projects'].includes(pathname) || pathname.startsWith('/api/fusion/chats/') || pathname.startsWith('/api/fusion/projects/')
+			|| pathname === '/api/schedules' || pathname.startsWith('/api/schedules/') || ['/api/fusion/history', '/api/fusion/model-settings', '/api/fusion/routing-preferences', '/api/fusion/chats', '/api/fusion/conversation-links', '/api/fusion/projects', '/api/fusion/open-file'].includes(pathname) || pathname.startsWith('/api/fusion/chats/') || pathname.startsWith('/api/fusion/projects/') || pathname.startsWith('/api/fusion/approvals/')
 			|| (chatId && (isImportedChat(chatId) || chatId.startsWith('chat-')))) {
 			const allowedHost = [`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`].includes(req.headers.host);
 			const sameOrigin = !req.headers.origin || req.headers.origin === `http://${req.headers.host}`;
@@ -455,6 +455,40 @@ const server = http.createServer(async (req, res) => {
 				git_hash: 'fusion',
 				capabilities: ['conversation-images', 'scoped-model-activity', 'dynamic-codex-catalog', 'in-chat-delegation', 'account-quotas', 'smart-detection', 'desktop-continuation-sync', 'native-reasoning', 'plan-aware-routing'],
 			});
+		}
+
+		const approvalMatch = pathname.match(/^\/api\/fusion\/approvals\/([^/]+)$/);
+		if (approvalMatch && method === 'POST') {
+			const body = await readJsonBody(req);
+			const resolved = resolvePendingApproval(decodeURIComponent(approvalMatch[1]), {
+				optionId: typeof body.optionId === 'string' ? body.optionId : null,
+				decision: typeof body.decision === 'string' ? body.decision : null,
+			});
+			if (!resolved) return sendJson(res, 404, { error: '该审批已处理或已过期。' });
+			return sendJson(res, 200, { ok: true, approval: resolved });
+		}
+
+		if (pathname === '/api/fusion/open-file' && method === 'POST') {
+			const body = await readJsonBody(req);
+			let raw = String(body.url || body.path || '').trim();
+			if (!raw) return sendJson(res, 400, { error: '缺少文件路径。' });
+			if (raw.startsWith('file://')) {
+				raw = raw.slice('file://'.length).split(/[?#]/, 1)[0];
+				try { raw = decodeURIComponent(raw); } catch {}
+			}
+			raw = raw.replace(/:\d+(?::\d+)?$/, '');
+			if (!path.isAbsolute(raw) || /[\x00-\x1f\x7f]/.test(raw)) {
+				return sendJson(res, 400, { error: '无效的本地文件路径。' });
+			}
+			if (!fs.existsSync(raw)) {
+				return sendJson(res, 404, { error: '文件或目录不存在。' });
+			}
+			const { spawn } = await import('node:child_process');
+			const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
+			const args = process.platform === 'win32' ? ['/c', 'start', '', raw] : [raw];
+			const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+			child.unref();
+			return sendJson(res, 200, { ok: true, path: raw });
 		}
 
 		if (pathname === '/api/fusion/dev-servers' && method === 'GET') {
@@ -670,6 +704,13 @@ const server = http.createServer(async (req, res) => {
 				const { worker, model, effort } = selection;
 				store.state.nodeModels ??= {};
 				store.state.nodeModels[worker] = { model, effort };
+				if (worker === 'codex-worker' && model) {
+					setPrimaryModel(model);
+					if (MODEL_CATALOG_ENABLED) {
+						try { generateFusionModelCatalog(model); } catch {}
+					}
+					store.broadcastFusionEvent('orchestrator_updated', store.state.orchestrator);
+				}
 				store.bumpRevision('agents');
 				return sendJson(res, 200, selection);
 			}
@@ -1019,6 +1060,11 @@ const server = http.createServer(async (req, res) => {
 					}
 				}
 				setPrimaryModel(effectiveModel);
+				store.state.nodeModels ??= {};
+				store.state.nodeModels['codex-worker'] = {
+					model: effectiveModel,
+					effort: store.state.nodeModels['codex-worker']?.effort ?? null,
+				};
 				store.addSyncEvent({
 					kind: 'context',
 					actor: 'codex-orchestrator',
@@ -1297,6 +1343,10 @@ server.listen(PORT, HOST, () => {
 	}
 	// Warm up CPU sampler
 	getSystemResources(store.state.workspace).catch(() => {});
+	try {
+		const moved = backfillAntigravityDesktopProjects(store.state);
+		if (moved > 0) console.log(`[fusion-hub] 已将 ${moved} 条历史 Antigravity 会话从 CLI Project 归回真实项目`);
+	} catch {}
 	startCodexMirror();
 	startProjectMirror();
 	startProviderMirrors();

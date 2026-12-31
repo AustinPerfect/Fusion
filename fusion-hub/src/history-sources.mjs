@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { describeActivity, isToolItem, itemActivity, safeText } from './activities.mjs';
-import { dispatchReceipts } from './conversation-work.mjs';
+import { cleanAntigravityUserText, dispatchReceipts } from './conversation-work.mjs';
 import { conversationId, isBackgroundPrompt } from './history-identity.mjs';
 import { codexLineageLines } from './codex-history-lineage.mjs';
 import fs from 'node:fs';
@@ -455,36 +455,138 @@ function agyDiskIndex(folder) {
 	return { records, files };
 }
 
-async function importAgy(folder, publish, known, hidden, live, target, force = false) {
+function readAgyTranscript(folder, sessionId) {
+	const logsDir = path.join(geminiRoot, folder, 'brain', sessionId, '.system_generated', 'logs');
+	const fullFile = path.join(logsDir, 'transcript_full.jsonl');
+	const compactFile = path.join(logsDir, 'transcript.jsonl');
+	const logFile = fs.existsSync(fullFile) ? fullFile : fs.existsSync(compactFile) ? compactFile : null;
+	if (!logFile) return null;
+	try {
+		const raw = fs.readFileSync(logFile, 'utf8');
+		if (!raw.trim()) return null;
+		const messages = [];
+		for (const line of raw.split('\n')) {
+			if (!line.trim()) continue;
+			let item;
+			try { item = JSON.parse(line); } catch { continue; }
+			if (item.type === 'USER_INPUT') {
+				const rawText = typeof item.content === 'string' ? item.content : '';
+				const text = cleanAntigravityUserText(rawText);
+				const attachments = Array.isArray(item.media) ? item.media.length : 0;
+				if (text.trim() || attachments) {
+					messages.push({ role: 'user', text, at: timestamp(item.created_at), attachments });
+				}
+			} else if (item.type === 'PLANNER_RESPONSE' && typeof item.content === 'string' && item.content.trim()) {
+				const at = timestamp(item.created_at);
+				const prev = messages.at(-1);
+				if (prev?.role === 'assistant' && prev.at && at && Math.abs(Date.parse(at) - Date.parse(prev.at)) < 5000) {
+					prev.text += '\n\n' + item.content.trim();
+					prev.at = at;
+					if (item.model) prev.model = item.model;
+				} else {
+					messages.push({ role: 'assistant', text: item.content.trim(), at, attachments: 0, ...(item.model ? { model: item.model } : {}) });
+				}
+			}
+		}
+		return messages.length ? messages : null;
+	} catch {
+		return null;
+	}
+}
+
+async function importAgy(folder, publish, known, hidden, live, target, force = false, antigravityContinuations = {}) {
 	const disk = agyDiskIndex(folder);
-	if (!fs.existsSync(path.join(geminiRoot, folder)) || !fs.existsSync(agyBinary)) return;
+	if (!fs.existsSync(path.join(geminiRoot, folder))) return;
 	const source = folder === 'antigravity' ? 'antigravity-desktop' : 'antigravity-cli';
+	const contMap = folder === 'antigravity' ? antigravityContinuations : {};
 	const versioned = (record) => {
 		const stamp = Date.parse(timestamp(record.updatedAt) || '');
 		const pbFile = path.join(geminiRoot, folder, 'conversations', record.id + '.pb');
 		const dbFile = path.join(geminiRoot, folder, 'conversations', record.id + '.db');
+		const logsDir = path.join(geminiRoot, folder, 'brain', record.id, '.system_generated', 'logs');
+		const trStat = fs.statSync(path.join(logsDir, 'transcript_full.jsonl'), { throwIfNoEntry: false })
+			|| fs.statSync(path.join(logsDir, 'transcript.jsonl'), { throwIfNoEntry: false });
 		const stat = fs.statSync(pbFile, { throwIfNoEntry: false }) || fs.statSync(dbFile, { throwIfNoEntry: false });
-		const updatedAt = Number.isFinite(stamp) ? record.updatedAt : stat?.mtime.toISOString();
-		const fingerprint = stat ? [record.title, record.cwd, updatedAt, stat.size, stat.mtimeMs] : [record.title, record.cwd, updatedAt];
+		const latestMs = Math.max(Number.isFinite(stamp) ? stamp : 0, stat?.mtimeMs || 0, trStat?.mtimeMs || 0);
+		const updatedAt = latestMs ? new Date(latestMs).toISOString() : undefined;
+		const fingerprint = [record.title, record.cwd, updatedAt, stat?.size ?? 0, stat?.mtimeMs ?? 0, trStat?.size ?? 0, trStat?.mtimeMs ?? 0, 'agy-v3'];
 		return { ...record, updatedAt,
 			signature: createHash('sha256').update(JSON.stringify(fingerprint)).digest('hex'),
-			updated: Math.max(Date.parse(timestamp(updatedAt) || '') || 0, stat?.mtimeMs || 0),
+			updated: latestMs,
 		};
 	};
 	const pending = (record) => {
+		if (record.id in contMap) {
+			return force || contMap[record.id] !== versioned(record).signature;
+		}
 		const id = conversationId(source, record.id);
 		if (force && target && id === target) return true;
 		const previous = known[id];
 		return !hidden.has(id) && previous?.signature !== versioned(record).signature
 			&& (!live || !previous || previous.signature || Date.parse(previous.updatedAt || '') < versioned(record).updated);
 	};
-	const diskIds = [...new Set([...disk.files, ...disk.records.keys()])]
-		.filter((id) => !disk.records.get(id)?.child && (!target || conversationId(source, id) === target));
+	const diskIds = [...new Set([...disk.files, ...disk.records.keys(), ...Object.keys(contMap)])]
+		.filter((id) => !disk.records.get(id)?.child && (id in contMap || !target || conversationId(source, id) === target));
 	if (live && (!target || diskIds.length) && !diskIds.some((id) => pending(disk.records.get(id) || { id }))) {
 		await publish({ type: 'discovered', count: diskIds.length });
 		if (target && diskIds.length) await publish({ type: 'existing' });
 		return;
 	}
+
+	// Fast lock-free transcript.jsonl path first (works even while Antigravity Desktop holds the session open)
+	const remainingForAcp = [];
+	const candidates = new Map(diskIds.map((id) => [id, disk.records.get(id) || { id }]));
+	let reads = 0;
+	const recentlyAttempted = (record) => known[conversationId(source, record.id)]?.attemptedAt ?? 0;
+	const orderedDisk = [...candidates.values()];
+	if (live) orderedDisk.sort((a, b) => {
+		const aCont = a.id in contMap ? 0 : 1;
+		const bCont = b.id in contMap ? 0 : 1;
+		return aCont - bCont || recentlyAttempted(a) - recentlyAttempted(b);
+	});
+	const handledDirectly = new Set();
+	for (const record of orderedDisk) {
+		if (!pending(record)) {
+			handledDirectly.add(record.id);
+			await publish({ type: 'existing' });
+			continue;
+		}
+		const isCont = record.id in contMap;
+		if (!isCont && live && reads >= 6) {
+			handledDirectly.add(record.id);
+			await publish({ type: 'deferred', count: 1 });
+			continue;
+		}
+		const transcript = readAgyTranscript(folder, record.id);
+		if (transcript) {
+			reads++;
+			handledDirectly.add(record.id);
+			const revision = versioned(record);
+			if (isCont) {
+				await publish({
+					type: 'continuation', source: 'antigravity-desktop', id: record.id, items: transcript,
+					signature: revision.signature,
+					title: isBackgroundPrompt(record.title) ? null : record.title?.trim().slice(0, 160),
+					cwd: workspaceFor(record.cwd), archived: false, version: revision.updated,
+					updatedAt: [timestamp(revision.updatedAt), transcript.findLast((r) => r.at)?.at].filter(Boolean).sort().at(-1),
+				});
+			} else {
+				await deliver(source, revision, transcript, publish);
+			}
+		} else {
+			remainingForAcp.push(record);
+		}
+	}
+
+	if (!remainingForAcp.length && live && (!target || diskIds.length)) {
+		await publish({ type: 'discovered', count: diskIds.length });
+		return;
+	}
+	if (!fs.existsSync(agyBinary)) {
+		await publish({ type: 'discovered', count: diskIds.length });
+		return;
+	}
+
 	let replay = [];
 	let loadingId = null;
 	const reader = rpc(agyBinary, ['acp', '--disable-telemetry', '--app-data-dir', folder], (event) => {
@@ -500,14 +602,13 @@ async function importAgy(folder, publish, known, hidden, live, target, force = f
 		await reader.call('initialize', {
 			protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'fusion_history', version: '1.0.0' },
 		}, 15_000);
-		const candidates = new Map(diskIds.map((id) => [id, disk.records.get(id) || { id }]));
 		let cursor;
 		const seen = new Set();
 		while (!live || (target && !candidates.size)) {
 			const page = await reader.call('session/list', cursor ? { cursor } : {});
 			for (const item of page.sessions ?? []) {
 				if (!sessionPattern.test(item.sessionId) || disk.records.get(item.sessionId)?.child
-					|| (target && conversationId(source, item.sessionId) !== target)) continue;
+					|| (!(item.sessionId in contMap) && target && conversationId(source, item.sessionId) !== target)) continue;
 				candidates.set(item.sessionId, {
 					id: item.sessionId, title: item.title || disk.records.get(item.sessionId)?.title,
 					cwd: item.cwd || disk.records.get(item.sessionId)?.cwd,
@@ -519,23 +620,32 @@ async function importAgy(folder, publish, known, hidden, live, target, force = f
 			seen.add(cursor);
 		}
 		await publish({ type: 'discovered', count: candidates.size });
-		let reads = 0;
-		const recentlyAttempted = (record) => known[conversationId(source, record.id)]?.attemptedAt ?? 0;
-		const ordered = [...candidates.values()];
+		const ordered = [...candidates.values()].filter((r) => !handledDirectly.has(r.id));
 		if (live) ordered.sort((a, b) => recentlyAttempted(a) - recentlyAttempted(b));
 		for (const record of ordered) {
 			if (!pending(record)) {
 				await publish({ type: 'existing' });
 				continue;
 			}
-			if (live && reads >= 6) { await publish({ type: 'deferred', count: 1 }); continue; }
+			const isCont = record.id in contMap;
+			if (!isCont && live && reads >= 6) { await publish({ type: 'deferred', count: 1 }); continue; }
 			reads++;
 			const revision = versioned(record);
 			replay = [];
 			loadingId = record.id;
 			try {
 				await reader.call('session/load', { sessionId: record.id, cwd: workspaceFor(record.cwd) || process.cwd(), mcpServers: [] });
-				await deliver(source, revision, replay, publish);
+				if (isCont) {
+					await publish({
+						type: 'continuation', source: 'antigravity-desktop', id: record.id, items: replay,
+						signature: revision.signature,
+						title: isBackgroundPrompt(record.title) ? null : record.title?.trim().slice(0, 160),
+						cwd: workspaceFor(record.cwd), archived: false, version: revision.updated,
+						updatedAt: timestamp(revision.updatedAt),
+					});
+				} else {
+					await deliver(source, revision, replay, publish);
+				}
 				await reader.call('session/close', { sessionId: record.id }).catch(() => {});
 			} catch { await publish({ type: 'skipped', source, id: record.id, signature: revision.signature, unavailable: true }); }
 		}
@@ -606,7 +716,7 @@ async function deliver(source, record, messages, publish) {
 }
 
 async function run(source, publish, options) {
-	const { live, target, known, background, fullScan, force = false, continuations = {} } = options;
+	const { live, target, known, background, fullScan, force = false, continuations = {}, antigravityContinuations = {} } = options;
 	const hidden = new Set(background);
 	if (source === 'all' || source === 'codex') {
 		try {
@@ -686,7 +796,7 @@ async function run(source, publish, options) {
 	if (['all', 'antigravity', 'antigravity-desktop', 'antigravity-cli'].includes(source)) {
 		const folders = source === 'antigravity-desktop' ? ['antigravity'] : source === 'antigravity-cli' ? ['antigravity-cli'] : ['antigravity', 'antigravity-cli'];
 		for (const folder of folders) {
-			try { await importAgy(folder, publish, known, hidden, live, target, force); }
+			try { await importAgy(folder, publish, known, hidden, live, target, force, antigravityContinuations); }
 			catch { await publish({ type: 'source-error', source: folder === 'antigravity' ? 'antigravity-desktop' : folder }); }
 		}
 	}

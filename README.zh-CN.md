@@ -200,7 +200,7 @@ codex mcp add fusion-hub -- "$(command -v node)" "$PWD/fusion-hub/src/mcp-server
 
 Earth → **Mars** → Jupiter → Saturn
 
-当前最新版本：**[Mars 0.9.3](https://github.com/AustinPerfect/Fusion/releases/tag/mars-0.9.3)** · [查看全部发布记录](https://github.com/AustinPerfect/Fusion/releases)
+当前最新版本：**[Mars 0.9.5](https://github.com/AustinPerfect/Fusion/releases/tag/mars-0.9.5)** · [查看全部发布记录](https://github.com/AustinPerfect/Fusion/releases)
 
 [模型分工协议](AGENTS.md) · [Antigravity Computer Use](https://github.com/AustinPerfect/antigravity-computer-use) · [贡献指南](CONTRIBUTING.md) · [安全问题报告](SECURITY.md)
 
